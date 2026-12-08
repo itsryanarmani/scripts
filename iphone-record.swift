@@ -9,7 +9,9 @@
 //   swiftc -O iphone-record.swift -o iphone-record
 //   iphone-record <out.mov> [max-seconds]    default 60 s; Ctrl-C or SIGINT stops early
 //
-// Exit codes: 0 saved, 2 no phone found, 3 the phone gave no usable input.
+// Exit codes: 0 saved, 2 no phone found, 3 the phone gave no usable input,
+// 4 the recording failed or the file is empty. It takes the first USB screen
+// device it finds, so unplug a second phone first.
 //
 // TRAPS
 //   - Starting the capture kills the USB port forward to WebDriverAgent. Drive
@@ -40,8 +42,8 @@ func findPhone() -> AVCaptureDevice? {
 }
 var device: AVCaptureDevice? = nil
 for _ in 0..<20 { device = findPhone(); if device != nil { break }; RunLoop.main.run(until: Date().addingTimeInterval(0.5)) }
-guard let dev = device else { print("NO_DEVICE all=\(AVCaptureDevice.devices().map{$0.localizedName})"); exit(2) }
-print("DEVICE \(dev.localizedName)")
+guard let dev = device else { print("NO_DEVICE: connect, unlock and trust the phone"); exit(2) }
+print("DEVICE found")
 
 let session = AVCaptureSession()
 let movie = AVCaptureMovieFileOutput()
@@ -51,16 +53,26 @@ session.startRunning()
 try? FileManager.default.removeItem(atPath: out)
 final class Done: NSObject, AVCaptureFileOutputRecordingDelegate {
     func fileOutput(_ o: AVCaptureFileOutput, didFinishRecordingTo u: URL, from c: [AVCaptureConnection], error: Error?) {
-        print("DONE \(u.path) err=\(String(describing: error))"); exit(0)
+        // A stop request sets an error with AVErrorRecordingSuccessfullyFinishedKey = true.
+        let finished = (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool ?? (error == nil)
+        let size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0
+        guard finished, size > 0 else { print("FAILED size=\(size)"); exit(4) }
+        print("DONE \(u.path)"); exit(0)
     }
 }
 let d = Done()
 movie.startRecording(to: URL(fileURLWithPath: out), recordingDelegate: d)
 print("RECORDING")
 fflush(stdout)
-signal(SIGINT, SIG_IGN)
-let sig = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-sig.setEventHandler { movie.stopRecording() }
-sig.resume()
+var sources: [DispatchSourceSignal] = []
+for number in [SIGINT, SIGTERM] {
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler { movie.stopRecording() }
+    source.resume()
+    sources.append(source)
+}
 DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { movie.stopRecording() }
+// If the file never finalizes, exit instead of hanging.
+DispatchQueue.main.asyncAfter(deadline: .now() + seconds + 15) { print("TIMEOUT"); exit(4) }
 RunLoop.main.run()
