@@ -14,5 +14,6 @@ Repeatable pull -> breakdown -> ideas pipeline. Free sources only.
 | `suggest_ideas.sh` | cross-niche formats + 10 ideas via claude-hub |
 | `log_run.py` | append to `runs.jsonl` (feedback, wall time, tokens, quality) |
 | `run_round.sh` | glue for the pull steps |
+| `round2_synth.sh` | claude-hub writes cross-niche formats, ideas and production briefs (cards.json) |
 
 Round 1 lessons: YouTube downloads need a cookie or JS runtime from datacenter IPs (blocked); TikTok downloads work; Reddit direct JSON is 403 from the box, use Monid; OpenRouter free vision models were rate limited, claude-hub worked.
