@@ -5,7 +5,7 @@ import sys, json, subprocess, os, shutil
 YT = shutil.which("yt-dlp") or os.path.join(os.path.dirname(__file__), "../.venv/bin/yt-dlp")
 def flat(url, n):
     p = subprocess.run([YT, "--flat-playlist", "-J", "--playlist-end", str(n), url], capture_output=True, text=True)
-    try: d = json.loads(p.stdout)
+    try: d = json.loads(p.stdout) or {}
     except Exception: return []
     return [{"id": e["id"], "title": e.get("title"), "views": e.get("view_count"), "duration": e.get("duration"),
              "url": f"https://www.youtube.com/watch?v={e['id']}"} for e in d.get("entries", []) if e]
