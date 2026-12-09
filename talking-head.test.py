@@ -12,32 +12,15 @@
 7. Pitch. Measured F0 stays within 8%. Control asetrate must move F0 more than 8%.
 8. Words. cut writes words.json. Disabled pace: speed reads 01-cut.mp4.
 9. Stale, overwrite, and a comma in the path.
-10. Failed stage. A non-zero exit records no output and no verdict. The old
-    files are deleted before the stage runs. Repro: jumpcut once, pace again,
-    then `jumpcut --emphasis not-json` exits 1. project.json must not keep
-    the old 04-jumpcut.mp4, status must not call it current, and speed
-    exits 2 and names jumpcut. Graphics, emotion, and qa do the same.
+10. Failed stage. A non-zero exit deletes the old files first and records no output or verdict. Repro: jumpcut once, pace again, then `jumpcut --emphasis not-json` exits 1. project.json must not keep 04-jumpcut.mp4, status must not call it current, and speed exits 2 and names jumpcut. Graphics, emotion, and qa do the same.
 11. Bad beats. `pace --beats` with a missing file, invalid JSON, or a non-object
     exits 2. It must not exit 0 and ignore the path.
-12. New project. Only cut, pace, look, and speed start enabled. `enable emotion`
-    without `--emotion NAME` exits 2. The example in talking-head.md, including
-    `run --until qa`, finishes on that new project. Jumpcut, emotion, graphics,
-    and qa stay off unless enabled.
-13. Matching report. Look and jumpcut read the pace report when pace is enabled,
-    otherwise 01-cut.report.json. A missing report, or one whose input token
-    does not match the current input, exits 2 and names the file. The stage
-    script does not run.
+12. New project. Only cut, pace, look, and speed start enabled. `enable emotion` without `--emotion NAME` exits 2. The example in talking-head.md, including `run --until qa`, finishes. Jumpcut, emotion, graphics, and qa stay off unless enabled.
+13. Matching report. Look and jumpcut read the pace report when pace is on, otherwise 01-cut.report.json. A missing report, or one whose input token does not match, exits 2 and names the file. The stage script does not run.
 14. Saved skills. `--skills` is stored in project.json and a later command
     works with the variable unset.
 15. CI skip. When this e2e cannot run, the job summary says "not run".
-16. Emotion arguments. energy.py is called as SRC OUT --emotion NAME. It
-    writes OUT.pace.json and recommended_rate, and it does not take
-    --json. lines.py is called with the transcript tidy.sh wrote for
-    pace, or for cut when pace is off, not with the video, and it does
-    not take --json. `enable emotion --emotion warm` then
-    `run --until emotion` on a synthetic say clip exits 0, and the
-    video, the pace json, and recommended_rate exist. Rung 3 exits 2
-    and names the missing regen.py until that script lands.
+16. Emotion arguments. energy.py is SRC OUT --emotion NAME, writes OUT.pace.json and recommended_rate, and does not take --json. lines.py reads the pace transcript, or the cut transcript when pace is off. enable then run --until emotion exits 0. Rung 3 exits 2 and names the missing regen.py.
 17. Pace failed, then speed. Pace stays enabled and its file is gone.
     speed must exit 2 and name pace. It must not encode 01-cut.mp4.
     Without the fix, speed opens that cut and exits 0.
@@ -46,6 +29,10 @@
     failure in project.json. Forcing "pass" true still fails this check.
 19. Both earlier stages off. cut and pace disabled: speed reads the
     source. It must not die with "run cut before speed".
+20. Emotion rate. No --rate and recommended_rate 1.00: speed uses 1.00, source emotion, and the output stays about as long as its input. --rate 1.10 wins (source explicit), including the next run with no flag. --rate 1.3 exits 2.
+21. Stale rung-1 video. Rung 1 on take one, then the source changes to a path with a space and a comma, run --until look, then emotion --rung 2. The old 05-emotion.mp4 is not stored on the new token. status is not stale. speed opens the previous stage's picture.
+22. Graphics skip. With graphics enabled, run --until graphics writes no 06-speed.mp4 and passes --pace <rate> to render.sh.
+23. Emotion name. enable emotion --emotion bogus exits 2 and lists the presets from energy.py.
 Needs ffmpeg, say, and TALKING_HEAD_SKILLS with tidy.sh and pace.py.
 No ffmpeg: print SKIP, write "not run" to the job summary, and exit 0.
 No say: the logic checks still run; the speech e2e is not run.
@@ -153,8 +140,6 @@ def build_clip(dest):
     ff("-f", "lavfi", "-i", f"color=c=0x335577:s=640x360:r=25:d={seconds:.3f}", "-i", str(work / "mix.wav"), "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(dest))
     return round(spans["drop"][0] - 0.15, 3), round(spans["drop"][1] + 0.15, 3)
 def emotion_clip(dest, face):
-    # Still front face plus one spoken line. Look can exit 0, so
-    # run --until emotion reaches the emotion stage.
     work = dest.parent / "_emotion_build"
     work.mkdir()
     subprocess.check_call(["say", "-o", str(work / "line.aiff"), "Please remember the apple."])
@@ -193,42 +178,14 @@ python3 -c 'import json,sys; json.dump({"keep":[[0.0,1.0]],"audio_start_s":0,"or
 printf '[   0.0] Please remember the apple maybe.\\n' > "${out%.*}.transcript.txt"
 """)
     (edit / "pace.py").write_text("raise SystemExit(0)\n")
-    (edit / "look.py").write_text("""import json, sys
-from pathlib import Path
-here = Path(__file__).resolve().parent
-count = here / "look.count"
-count.write_text(str(int(count.read_text()) + 1 if count.is_file() else 1))
-(here / "look.args").write_text("\\n".join(sys.argv[1:]) + "\\n")
-print(json.dumps({"flags": [], "samples": 1}))
-""")
-    (jump / "jumpcut.py").write_text("""import json, sys, shutil
-from pathlib import Path
-here = Path(__file__).resolve().parent
-count = here / "jumpcut.count"
-count.write_text(str(int(count.read_text()) + 1 if count.is_file() else 1))
-(here / "jumpcut.args").write_text("\\n".join(sys.argv[1:]) + "\\n")
-args = sys.argv[1:]
-if "--emphasis" in args:
-    emph = args[args.index("--emphasis") + 1]
-    try:
-        json.loads(Path(emph).read_text())
-    except Exception:
-        raise SystemExit(1)
-shutil.copy(args[0], args[1])
-print(json.dumps({"stage": "jumpcut"}))
-""")
+    (edit / "look.py").write_text("import json,sys\nfrom pathlib import Path\nhere=Path(__file__).resolve().parent\nc=here/'look.count'\nc.write_text(str(int(c.read_text())+1 if c.is_file() else 1))\n(here/'look.args').write_text('\\n'.join(sys.argv[1:])+'\\n')\nprint(json.dumps({'flags':[],'samples':1}))\n")
+    (jump / "jumpcut.py").write_text("import json,sys,shutil\nfrom pathlib import Path\nhere=Path(__file__).resolve().parent\nc=here/'jumpcut.count'\nc.write_text(str(int(c.read_text())+1 if c.is_file() else 1))\n(here/'jumpcut.args').write_text('\\n'.join(sys.argv[1:])+'\\n')\nargs=sys.argv[1:]\nif '--emphasis' in args:\n  try: json.loads(Path(args[args.index('--emphasis')+1]).read_text())\n  except Exception: raise SystemExit(1)\nshutil.copy(args[0],args[1]); print(json.dumps({'stage':'jumpcut'}))\n")
     (graph / "prep.sh").write_text("#!/bin/bash\nexit 0\n")
     (graph / "build.py").write_text("raise SystemExit(0)\n")
     (graph / "cutouts.sh").write_text("#!/bin/bash\nexit 0\n")
     (graph / "render.sh").write_text("#!/bin/bash\nexit 1\n")
-    (emo / "energy.py").write_text("""import pathlib, sys
-pathlib.Path(__file__).with_name("energy.args").write_text("\\n".join(sys.argv[1:]) + "\\n")
-raise SystemExit(1)
-""")
-    (emo / "lines.py").write_text("""import pathlib, sys
-pathlib.Path(__file__).with_name("lines.args").write_text("\\n".join(sys.argv[1:]) + "\\n")
-print("No line failed the heuristic. Keep the take.")
-""")
+    (emo / "energy.py").write_text("import json,pathlib,shutil,sys\nif '-h' in sys.argv or '--help' in sys.argv:\n print('--emotion {calm,confident,excited,sad,serious,surprised,warm}'); raise SystemExit(0)\npathlib.Path(__file__).with_name('energy.args').write_text('\\n'.join(sys.argv[1:])+'\\n')\nif not pathlib.Path(__file__).with_name('energy.ok').is_file(): raise SystemExit(1)\nshutil.copy(sys.argv[1],sys.argv[2])\npathlib.Path(sys.argv[2]).with_suffix('.pace.json').write_text(json.dumps({'recommended_rate':1.0})+'\\n')\nprint(json.dumps({'recommended_rate':1.0}))\n")
+    (emo / "lines.py").write_text("import pathlib,sys\npathlib.Path(__file__).with_name('lines.args').write_text('\\n'.join(sys.argv[1:])+'\\n')\nprint('No line failed the heuristic. Keep the take.')\n")
 def logic_checks():
     # Each check below is false on the code the review sent back.
     root = Path(tempfile.mkdtemp(prefix="talking-head-logic-"))
@@ -262,6 +219,8 @@ def logic_checks():
     code, _, err = call(stub, "--dir", str(fresh), "enable", "emotion", "--emotion", "warm")
     data = project_of(fresh)
     note("enable_emotion", code == 0 and data["stages"]["emotion"]["enabled"] is True and data["emotion"] == "warm", err)
+    code, _, err = call(stub, "--dir", str(fresh), "enable", "emotion", "--emotion", "bogus")
+    note("emotion_name", code == 2 and "warm" in err and "calm" in err and "excited" in err and project_of(fresh).get("emotion") == "warm", err)
     code, _, err = call(stub, "--dir", str(fresh), "disable", "look")
     note("disable", code == 0 and project_of(fresh)["stages"]["look"]["enabled"] is False, err)
     saved = root / "saved"
@@ -287,16 +246,12 @@ def logic_checks():
     pipe = root / "pipe"
     call(stub, "init", str(src), "--dir", str(pipe))
     data = project_of(pipe); data["words"] = str(words); save_project(pipe, data)
-    call(stub, "--dir", str(pipe), "cut")
-    call(stub, "--dir", str(pipe), "pace")
+    call(stub, "--dir", str(pipe), "cut"); call(stub, "--dir", str(pipe), "pace")
     look_py = stub / "talking-head-edit/scripts"
     jump_py = stub / "talking-head-jumpcut/scripts"
-    call(stub, "--dir", str(pipe), "look")
-    call(stub, "--dir", str(pipe), "jumpcut")
+    call(stub, "--dir", str(pipe), "look"); call(stub, "--dir", str(pipe), "jumpcut")
     note("report_pace", "02-pace.report.json" in (look_py / "look.args").read_text() and "02-pace.report.json" in (jump_py / "jumpcut.args").read_text())
-    call(stub, "--dir", str(pipe), "disable", "pace")
-    call(stub, "--dir", str(pipe), "look")
-    call(stub, "--dir", str(pipe), "jumpcut")
+    call(stub, "--dir", str(pipe), "disable", "pace"); call(stub, "--dir", str(pipe), "look"); call(stub, "--dir", str(pipe), "jumpcut")
     look_args, jump_args = (look_py / "look.args").read_text(), (jump_py / "jumpcut.args").read_text()
     note("report_cut", "01-cut.report.json" in look_args and "02-pace.report.json" not in look_args and "01-cut.report.json" in jump_args and "02-pace.report.json" not in jump_args, look_args + jump_args)
     call(stub, "--dir", str(pipe), "enable", "pace")
@@ -313,10 +268,8 @@ def logic_checks():
     retake = root / "retake"
     call(stub, "init", str(src), "--dir", str(retake))
     data = project_of(retake); data["words"] = str(words); save_project(retake, data)
-    call(stub, "--dir", str(retake), "enable", "jumpcut")
-    call(stub, "--dir", str(retake), "disable", "look")
-    call(stub, "--dir", str(retake), "cut")
-    call(stub, "--dir", str(retake), "pace")
+    call(stub, "--dir", str(retake), "enable", "jumpcut"); call(stub, "--dir", str(retake), "disable", "look")
+    call(stub, "--dir", str(retake), "cut"); call(stub, "--dir", str(retake), "pace")
     code, _, err = call(stub, "--dir", str(retake), "jumpcut")
     old_jump = sha(retake / "04-jumpcut.mp4")
     call(stub, "--dir", str(retake), "pace")
@@ -333,10 +286,8 @@ def logic_checks():
     gfx = root / "gfx"
     call(stub, "init", str(src), "--dir", str(gfx))
     data = project_of(gfx); data["words"] = str(words); save_project(gfx, data)
-    call(stub, "--dir", str(gfx), "cut")
-    call(stub, "--dir", str(gfx), "disable", "look")
-    call(stub, "--dir", str(gfx), "disable", "pace")
-    call(stub, "--dir", str(gfx), "enable", "graphics")
+    call(stub, "--dir", str(gfx), "cut"); call(stub, "--dir", str(gfx), "disable", "look")
+    call(stub, "--dir", str(gfx), "disable", "pace"); call(stub, "--dir", str(gfx), "enable", "graphics")
     planted, verdict = gfx / "07-graphics.mp4", gfx / "07-graphics.verdict.json"
     shutil.copy(src, planted); verdict.write_text("{}\n")
     data = project_of(gfx)
@@ -346,13 +297,17 @@ def logic_checks():
     code, _, err = call(stub, "--dir", str(gfx), "graphics")
     data = project_of(gfx)
     note("failed_graphics", code == 1 and data["stages"]["graphics"]["output"] is None and data["stages"]["graphics"]["verdict"] is None and data["stages"]["graphics"].get("failure") == 1 and not planted.exists() and not verdict.exists(), err)
+    render = stub / "talking-head-graphics/scripts/render.sh"
+    render.write_text("#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/render.args\"\n: > \"$2\"\n")
+    code, _, err = call(stub, "--dir", str(gfx), "run", "--until", "graphics", "--rate", "0.90")
+    args_path = stub / "talking-head-graphics/scripts/render.args"
+    args = args_path.read_text().splitlines() if args_path.is_file() else []
+    note("graphics_pace", code == 0 and not (gfx / "06-speed.mp4").exists() and "--pace" in args and args[args.index("--pace") + 1] == "0.9", err + "\n".join(args))
     emo = root / "emo"
     call(stub, "init", str(src), "--dir", str(emo))
     data = project_of(emo); data["words"] = str(words); save_project(emo, data)
-    call(stub, "--dir", str(emo), "cut")
-    call(stub, "--dir", str(emo), "pace")
-    call(stub, "--dir", str(emo), "disable", "look")
-    call(stub, "--dir", str(emo), "enable", "emotion", "--emotion", "warm")
+    call(stub, "--dir", str(emo), "cut"); call(stub, "--dir", str(emo), "pace")
+    call(stub, "--dir", str(emo), "disable", "look"); call(stub, "--dir", str(emo), "enable", "emotion", "--emotion", "warm")
     planted = emo / "05-emotion.mp4"
     shutil.copy(src, planted)
     (emo / "05-emotion-r1.json").write_text("{}\n")
@@ -428,6 +383,32 @@ def logic_checks():
     data = project_of(shifted)
     ratio = body.get("f0_ratio")
     note("measured_fail", code == 1 and body.get("pass") is False and isinstance(ratio, (int, float)) and abs(ratio - 1) > 0.08 and data["stages"]["speed"].get("failure") == 1, err + "\n" + json.dumps(body))
+    (stub / "talking-head-emotion/scripts/energy.ok").write_text("1\n")
+    code, _, err = call(stub, "--dir", str(emo), "emotion", "--rung", "1")
+    src_d = dur(emo / "01-cut.mp4")
+    code_s, _, err_s = call(stub, "--dir", str(emo), "speed")
+    verdict_path = emo / "06-speed.verdict.json"
+    body = json.loads(verdict_path.read_text()) if verdict_path.is_file() else {}
+    speed_mp4 = emo / "06-speed.mp4"
+    near = speed_mp4.is_file() and abs(dur(speed_mp4) - src_d) < 0.05
+    note("emotion_rate", code == 0 and code_s == 0 and body.get("source") == "emotion" and body.get("rate") == 1 and near, f"{err}{err_s}{body}")
+    code_x, _, err_x = call(stub, "--dir", str(emo), "speed", "--rate", "1.10")
+    code_k, _, err_k = call(stub, "--dir", str(emo), "speed")
+    body = json.loads(verdict_path.read_text()) if verdict_path.is_file() else {}
+    note("explicit_rate", code_x == 0 and code_k == 0 and body.get("source") == "explicit" and abs(float(body.get("rate") or 0) - 1.1) < 1e-9 and project_of(emo).get("rate_source") == "explicit", err_x + err_k)
+    code_b, _, err_b = call(stub, "--dir", str(emo), "speed", "--rate", "1.3")
+    note("rate_range", code_b == 2 and "0.90" in err_b and "1.15" in err_b, err_b)
+    box = root / "Take two, notes"; box.mkdir(); one, two = box / "take one.mp4", box / "take two.mp4"; shutil.copy(src, one); shutil.copy(src, two)
+    proj = root / "rung-stale"; call(stub, "init", str(one), "--dir", str(proj))
+    data = project_of(proj); data["words"] = str(words); save_project(proj, data)
+    call(stub, "--dir", str(proj), "enable", "emotion", "--emotion", "warm"); call(stub, "--dir", str(proj), "run", "--until", "look"); call(stub, "--dir", str(proj), "emotion", "--rung", "1")
+    data = project_of(proj); data["source"] = str(two.resolve()); save_project(proj, data)
+    code_l, _, err_l = call(stub, "--dir", str(proj), "run", "--until", "look")
+    code_r, _, err_r = call(stub, "--dir", str(proj), "emotion", "--rung", "2")
+    recorded = project_of(proj)["stages"]["emotion"].get("output")
+    code_u, out_u, _ = call(stub, "--dir", str(proj), "status"); status = json.loads(out_u.strip().splitlines()[-1])
+    code_p, _, err_p = call(stub, "--dir", str(proj), "speed", "--rate", "1.1"); speed_in = project_of(proj)["stages"]["speed"].get("input") or ""
+    note("stale_rung", code_l == 0 and code_r == 0 and recorded is None and (proj / "05-emotion.mp4").is_file() and status.get("stale") == [] and code_u == 0 and code_p == 0 and speed_in.endswith("02-pace.mp4") and "05-emotion.mp4" not in speed_in and ", " in data["source"], f"{err_l}{err_r}{err_p}{recorded}{speed_in}")
     return checks, root
 def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"): skip("no ffmpeg")
@@ -526,6 +507,12 @@ def main():
     disk = json.loads(pace_json.read_text()) if pace_json.is_file() else {}
     checks["emotion_run"] = code_init == 0 and code_on == 0 and code_run == 0 and (emo_proj / "05-emotion.mp4").is_file() and pace_json.is_file() and body.get("recommended_rate") is not None and body.get("recommended_rate") == disk.get("recommended_rate") and str(body.get("pace", "")).endswith("05-emotion.pace.json")
     if not checks["emotion_run"]: print("\n".join((err_init, err_on, err_run))[-2000:], file=sys.stderr)
+    code_sp, _, err_sp = call(skills, "--dir", str(emo_proj), "speed")
+    sp_path, sp_mp4, emo_mp4 = emo_proj / "06-speed.verdict.json", emo_proj / "06-speed.mp4", emo_proj / "05-emotion.mp4"
+    sp = json.loads(sp_path.read_text()) if sp_path.is_file() else {}
+    same_len = sp_mp4.is_file() and emo_mp4.is_file() and abs(dur(sp_mp4) / dur(emo_mp4) - 1) < 0.05
+    checks["emotion_speed"] = code_sp == 0 and sp.get("source") == "emotion" and sp.get("rate") == 1 and same_len
+    if not checks["emotion_speed"]: print(err_sp[-1500:], sp, file=sys.stderr)
     code_lines, _, err_lines = call(skills, "--dir", str(emo_proj), "emotion", "--emotion", "warm", "--rung", "2")
     lines_path = emo_proj / "05-emotion-r2.json"
     lines_body = json.loads(lines_path.read_text()) if lines_path.is_file() else {}
