@@ -6,7 +6,7 @@
 No retakes stage. A new project enables cut, pace, and speed.
 TALKING_HEAD_SKILLS or --skills DIR (saved in project.json, no default path).
 Missing script exits 2.
-Exit 0 done, 1 stale status, 2 bad use.
+Exit 0 done, 1 measured fail or stale status, 2 bad use.
 """
 import json, os, shutil, struct, subprocess, sys, tempfile
 from pathlib import Path
@@ -38,13 +38,17 @@ def need(stage, rel):
 def guard(source, out):
     if Path(source).resolve() == Path(out).resolve(): die(f"talking-head: refusing to write over the source: {source}")
 def latest_input(data, stage, stop=None):
-    # A disabled stage is skipped, so an old file from it is not the input.
+    # Fall back only past a disabled stage. An enabled stage with no file
+    # is the one this stage must open, so stop and name it.
     for prev in reversed(ORDER[:ORDER.index(stop or stage)]):
         rec = data["stages"][prev]
-        if rec.get("enabled", True) and rec.get("output") and Path(rec["output"]).is_file():
-            return Path(rec["output"])
-    if stage == "cut": return Path(data["source"])
-    die(f"talking-head: wrong order: run cut before {stage}")
+        if not rec.get("enabled", True):
+            continue
+        out = rec.get("output")
+        if out and Path(out).is_file():
+            return Path(out)
+        die(f"talking-head: {prev} is enabled but has no output; run {prev} first")
+    return Path(data["source"])
 def drop(path):
     path = Path(path)
     if path.is_file() or path.is_symlink(): path.unlink()
@@ -227,7 +231,13 @@ def stage_speed(data, path, rate):
         payload["pass"] = abs(payload["f0_ratio"] - 1) <= 0.08 and got == fps
     else:
         payload["status"] = "not checked"
-    mark(data, path, "speed", inp, out, write_json(verdict, payload))
+    written = write_json(verdict, payload)
+    mark(data, path, "speed", inp, out, written)
+    if payload.get("pass") is False:
+        # Keep the file and the verdict. run must stop, and project.json records it.
+        data["stages"]["speed"]["failure"] = 1
+        save(data, path)
+        sys.exit(1)
 def stage_status(data):
     stale, rows = [], []
     for name in ORDER:

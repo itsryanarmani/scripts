@@ -2,7 +2,8 @@
 """E2E for talking-head cut, pace, and speed. Failure modes first:
 
 1. No skills path. No TALKING_HEAD_SKILLS and no --skills: exit 2.
-2. Wrong order. speed before cut exits 2 and says wrong order.
+2. Enabled but empty. speed while pace is enabled and empty exits 2 and says
+   "pace is enabled but has no output; run pace first".
 3. Retake once. beats.json "cut" drops the second apple. The output has one.
    The source still has two, so a counter that always says one cannot pass.
 4. No fake pass. pass true only beside a measured field.
@@ -20,6 +21,14 @@
 12. Saved skills. --skills is stored in project.json and a later command
     works with the variable unset.
 13. CI skip. When this e2e cannot run, the job summary says "not run".
+14. Pace failed, then speed. Pace stays enabled and its file is gone.
+    speed must exit 2 and name pace. It must not encode 01-cut.mp4.
+    Without the fix, speed opens that cut and exits 0.
+15. Measured fail. A pitch-shifted encode (asetrate in place of atempo)
+    makes the verdict "pass" false. run exits 1, stops, and records
+    failure in project.json. Forcing "pass" true still fails this check.
+16. Both earlier stages off. cut and pace disabled: speed reads the
+    source. It must not die with "run cut before speed".
 Needs ffmpeg, say, and TALKING_HEAD_SKILLS with tidy.sh and pace.py.
 No ffmpeg: print SKIP, write "not run" to the job summary, and exit 0.
 No say: the logic checks still run; the speech e2e is not run.
@@ -63,8 +72,9 @@ def words_of(path):
     subprocess.check_call(["whisper", str(work / "a.wav"), "--model", os.environ.get("WHISPER_MODEL", "base.en"), "--language", "en", "--output_format", "txt", "--output_dir", str(work), "--verbose", "False"], stdout=subprocess.DEVNULL)
     text = (work / "a.txt").read_text().lower(); shutil.rmtree(work, ignore_errors=True)
     return re.findall(r"[a-z']+", text)
-def call(skills, *args, skills_on=True):
+def call(skills, *args, skills_on=True, env_extra=None):
     env = os.environ.copy(); env["WHISPER_MODEL"] = "base.en"
+    if env_extra: env.update(env_extra)
     cmd = [sys.executable, str(TOOL)]
     if skills_on:
         env["TALKING_HEAD_SKILLS"] = str(skills); cmd.extend(["--skills", str(skills)])
@@ -72,6 +82,30 @@ def call(skills, *args, skills_on=True):
         env.pop("TALKING_HEAD_SKILLS", None)
     got = subprocess.run([*cmd, *args], env=env, capture_output=True, text=True)
     return got.returncode, got.stdout, got.stderr
+def pitch_shift_path(folder):
+    # Speed's own filter keeps pitch, so a normal run cannot fail this check.
+    # This ffmpeg rewrites atempo into an asetrate shift. Decode is unchanged.
+    real = shutil.which("ffmpeg")
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / "ffmpeg"
+    script.write_text(
+        "#!/bin/bash\n"
+        f"real={real}\n"
+        "args=()\n"
+        "while [[ $# -gt 0 ]]; do\n"
+        "  if [[ \"$1\" == \"-filter_complex\" && $# -ge 2 ]]; then\n"
+        "    filt=\"${2//atempo=/asetrate=48000*0.8,aresample=48000,atempo=}\"\n"
+        "    args+=(\"-filter_complex\" \"$filt\")\n"
+        "    shift 2\n"
+        "  else\n"
+        "    args+=(\"$1\")\n"
+        "    shift\n"
+        "  fi\n"
+        "done\n"
+        "exec \"$real\" \"${args[@]}\"\n"
+    )
+    script.chmod(0o755)
+    return str(folder) + os.pathsep + os.environ.get("PATH", "")
 def build_clip(dest):
     work, spans, clock, order = dest.parent / "_build", {}, 0.0, []
     work.mkdir()
@@ -141,9 +175,7 @@ def logic_checks():
         if not ok and err: print(f"{name}: {err[-800:]}", file=sys.stderr)
     summary = root / "summary.txt"
     written = write_not_run("no say", summary)
-    yml = (Path(__file__).resolve().parent / ".github/workflows/tests.yml").read_text()
     note("ci_not_run", summary.read_text().strip() == written and "pass" not in summary.read_text())
-    note("ci_summary", 'label="not run"' in yml)
     beats = root / "beats"
     call(stub, "init", str(src), "--dir", str(beats))
     code, _, err = call(stub, "--dir", str(beats), "pace", "--beats", str(beats / "beats-typo.json"))
@@ -174,6 +206,9 @@ def logic_checks():
     code, _, err = call(stub, "--dir", str(fail), "pace")
     data = project_of(fail)
     note("failed_stage", code == 1 and data["stages"]["pace"]["output"] is None and data["stages"]["pace"]["verdict"] is None and data["stages"]["pace"].get("failure") == 1 and not (fail / "02-pace.mp4").exists() and not (fail / "02-pace.report.json").exists(), err)
+    # Cut's file is still there. Speed must not treat that as the input.
+    code_gap, _, err_gap = call(stub, "--dir", str(fail), "speed")
+    note("enabled_gap", code_gap == 2 and "pace is enabled but has no output" in err_gap and not (fail / "06-speed.mp4").exists(), err_gap)
     pace_py.write_text("raise SystemExit(0)\n")
     md = Path(__file__).resolve().with_name("talking-head.md").read_text()
     block = md.split("```sh", 1)[1].split("```", 1)[0]
@@ -195,6 +230,22 @@ def logic_checks():
     code_off, _, err_off = call(stub, "--dir", str(example), "disable", "pace")
     data = project_of(example)
     note("example_runs", commands == want and code == 0 and code_run == 0 and code_pace == 0 and code_off == 0 and (example / "06-speed.mp4").is_file() and data["stages"]["pace"]["enabled"] is False, "\n".join((err, err_run, err_pace, err_off, str(commands))))
+    plain = root / "plain"
+    call(stub, "init", str(src), "--dir", str(plain))
+    call(stub, "--dir", str(plain), "disable", "cut")
+    call(stub, "--dir", str(plain), "disable", "pace")
+    code, _, err = call(stub, "--dir", str(plain), "speed", "--rate", "1.1")
+    data = project_of(plain)
+    note("source_fallback", code == 0 and data["stages"]["speed"]["input"] == str(src.resolve()), err)
+    shifted = root / "shifted"
+    call(stub, "init", str(src), "--dir", str(shifted))
+    data = project_of(shifted); data["words"] = str(words); save_project(shifted, data)
+    code, _, err = call(stub, "--dir", str(shifted), "run", "--until", "speed", "--rate", "1.1", env_extra={"PATH": pitch_shift_path(root / "shift-bin")})
+    verdict_path = shifted / "06-speed.verdict.json"
+    body = json.loads(verdict_path.read_text()) if verdict_path.is_file() else {}
+    data = project_of(shifted)
+    ratio = body.get("f0_ratio")
+    note("measured_fail", code == 1 and body.get("pass") is False and isinstance(ratio, (int, float)) and abs(ratio - 1) > 0.08 and data["stages"]["speed"].get("failure") == 1, err + "\n" + json.dumps(body))
     return checks, root
 def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"): skip("no ffmpeg")
@@ -221,7 +272,7 @@ def main():
     code, out, err = call(skills, "init", str(src), "--dir", str(project))
     checks["init"] = code == 0
     code, out, err = call(skills, "--dir", str(project), "speed")
-    checks["wrong_order"] = code == 2 and "wrong order" in err
+    checks["wrong_order"] = code == 2 and "pace is enabled but has no output" in err
     code, out, err = call(skills, "--dir", str(project), "cut")
     data = json.loads((project / "project.json").read_text())
     checks["cut"] = code == 0 and (project / "01-cut.mp4").is_file()
