@@ -291,25 +291,58 @@ def stage_jumpcut(data, path, emphasis):
     payload = as_json(proc.stdout) or {"stage": "jumpcut", "status": "not checked"}
     payload["report"] = str(report)
     mark(data, path, "jumpcut", inp, out, write_json(verdict, payload))
+def emotion_transcript(data):
+    # tidy.sh writes OUT.transcript.txt beside the cut or pace file it produced.
+    name = "pace" if data["stages"]["pace"].get("enabled", True) else "cut"
+    video = data["stages"][name].get("output")
+    if not video: die(f"talking-head: emotion rung 2 needs the {name} output")
+    transcript = Path(os.path.splitext(str(video))[0] + ".transcript.txt")
+    if not transcript.is_file(): die(f"talking-head: the {name} transcript is missing: {transcript}")
+    return transcript
+def show(text):
+    if text: sys.stdout.write(text if str(text).endswith("\n") else str(text) + "\n")
 def stage_emotion(data, path, name, rungs):
+    # energy.py is SRC OUT --emotion NAME. It writes OUT.pace.json and
+    # recommended_rate, and it does not change the overall speed.
+    # lines.py reads the transcript, not the video. Neither takes --json.
     if not name: die("talking-head: emotion needs --emotion NAME")
     inp = latest_input(data, "emotion")
     wanted = rungs or [1]
     scripts = [(rung, need("emotion", EMOTION[rung])) for rung in wanted]
-    files = [path.parent / "05-emotion.mp4", *(path.parent / f"05-emotion-r{rung}.json" for rung in (1, 2, 3))]
+    out_mp4 = path.parent / "05-emotion.mp4"
+    pace_json = Path(os.path.splitext(out_mp4)[0] + ".pace.json")
+    # Rung 2 only reads a transcript. Leave the rung 1 video and pace file in place.
+    if any(rung in (1, 3) for rung, _script in scripts):
+        files = [out_mp4, pace_json, *[path.parent / f"05-emotion-r{n}.json" for n in (1, 2, 3)]]
+    else:
+        files = [path.parent / f"05-emotion-r{rung}.json" for rung, _script in scripts]
     forget(data, path, "emotion", *files)
     data["emotion"] = name
-    out, done = None, None
+    done = None
     for rung, script in scripts:
         done = path.parent / f"05-emotion-r{rung}.json"
-        if rung == 3:
-            out = path.parent / "05-emotion.mp4"; guard(data["source"], out)
-            code = spawn([sys.executable, str(script), str(inp), str(out), "--emotion", name])
+        if rung == 1:
+            guard(data["source"], out_mp4)
+            proc = subprocess.run([sys.executable, str(script), str(inp), str(out_mp4), "--emotion", name], text=True, capture_output=True)
+            if proc.returncode != 0: failed(data, path, "emotion", inp, proc.returncode, proc.stderr or proc.stdout, *files)
+            show(proc.stdout)
+            report = as_json(proc.stdout) or {}
+            if report.get("recommended_rate") is None and pace_json.is_file(): report = as_json(pace_json.read_text()) or {}
+            if not pace_json.is_file() or report.get("recommended_rate") is None:
+                failed(data, path, "emotion", inp, 1, "talking-head: energy.py did not write recommended_rate and OUT.pace.json\n", *files)
+            write_json(done, {"stage": "emotion", "rung": 1, "recommended_rate": report["recommended_rate"], "pace": str(pace_json)})
+        elif rung == 2:
+            transcript = emotion_transcript(data)
+            proc = subprocess.run([sys.executable, str(script), str(transcript), "--emotion", name], text=True, capture_output=True)
+            if proc.returncode != 0: failed(data, path, "emotion", inp, proc.returncode, proc.stderr or proc.stdout, *files)
+            show(proc.stdout)
+            write_json(done, {"stage": "emotion", "rung": 2, "transcript": str(transcript), "status": "not checked", "text": proc.stdout})
         else:
-            out = inp; code = spawn([sys.executable, str(script), str(inp), "--emotion", name, "--json", str(done)])
-        if code != 0: failed(data, path, "emotion", inp, code, "", *files)
-    if done and not Path(done).is_file(): write_json(Path(done), {"stage": "emotion", "status": "not checked"})
-    mark(data, path, "emotion", inp, out, done)
+            guard(data["source"], out_mp4)
+            code = spawn([sys.executable, str(script), str(inp), str(out_mp4), "--emotion", name])
+            if code != 0: failed(data, path, "emotion", inp, code, "", *files)
+            if not done.is_file(): write_json(done, {"stage": "emotion", "rung": 3, "status": "not checked"})
+    mark(data, path, "emotion", inp, out_mp4 if out_mp4.is_file() else None, done)
 def stage_graphics(data, path):
     prep, build, cutouts, render = [need("graphics", rel) for rel in REL["graphics"]]
     inp, folder, out = latest_input(data, "graphics", "speed"), path.parent / "graphics", path.parent / "07-graphics.mp4"
@@ -368,7 +401,7 @@ def dispatch(cmd, data, path, flags):
     elif cmd == "look": stage_look(data, path, flags.get("--accept-look"))
     elif cmd == "speed": stage_speed(data, path, last("--rate"))
     elif cmd == "jumpcut": stage_jumpcut(data, path, last("--emphasis"))
-    elif cmd == "emotion": stage_emotion(data, path, last("--emotion"), rungs_of(flags))
+    elif cmd == "emotion": stage_emotion(data, path, last("--emotion") or data.get("emotion"), rungs_of(flags))
     elif cmd == "graphics": stage_graphics(data, path)
     elif cmd == "qa": stage_qa(data, path)
     elif cmd == "status": stage_status(data)

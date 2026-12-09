@@ -30,13 +30,21 @@
 14. Saved skills. `--skills` is stored in project.json and a later command
     works with the variable unset.
 15. CI skip. When this e2e cannot run, the job summary says "not run".
-16. Pace failed, then speed. Pace stays enabled and its file is gone.
+16. Emotion arguments. energy.py is called as SRC OUT --emotion NAME. It
+    writes OUT.pace.json and recommended_rate, and it does not take
+    --json. lines.py is called with the transcript tidy.sh wrote for
+    pace, or for cut when pace is off, not with the video, and it does
+    not take --json. `enable emotion --emotion warm` then
+    `run --until emotion` on a synthetic say clip exits 0, and the
+    video, the pace json, and recommended_rate exist. Rung 3 exits 2
+    and names the missing regen.py until that script lands.
+17. Pace failed, then speed. Pace stays enabled and its file is gone.
     speed must exit 2 and name pace. It must not encode 01-cut.mp4.
     Without the fix, speed opens that cut and exits 0.
-17. Measured fail. A pitch-shifted encode (asetrate in place of atempo)
+18. Measured fail. A pitch-shifted encode (asetrate in place of atempo)
     makes the verdict "pass" false. run exits 1, stops, and records
     failure in project.json. Forcing "pass" true still fails this check.
-18. Both earlier stages off. cut and pace disabled: speed reads the
+19. Both earlier stages off. cut and pace disabled: speed reads the
     source. It must not die with "run cut before speed".
 Needs ffmpeg, say, and TALKING_HEAD_SKILLS with tidy.sh and pace.py.
 No ffmpeg: print SKIP, write "not run" to the job summary, and exit 0.
@@ -144,6 +152,15 @@ def build_clip(dest):
     seconds = dur(work / "mix.wav")
     ff("-f", "lavfi", "-i", f"color=c=0x335577:s=640x360:r=25:d={seconds:.3f}", "-i", str(work / "mix.wav"), "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(dest))
     return round(spans["drop"][0] - 0.15, 3), round(spans["drop"][1] + 0.15, 3)
+def emotion_clip(dest, face):
+    # Still front face plus one spoken line. Look can exit 0, so
+    # run --until emotion reaches the emotion stage.
+    work = dest.parent / "_emotion_build"
+    work.mkdir()
+    subprocess.check_call(["say", "-o", str(work / "line.aiff"), "Please remember the apple."])
+    ff("-i", str(work / "line.aiff"), "-ar", "48000", "-ac", "1", str(work / "line.wav"))
+    seconds = dur(work / "line.wav")
+    ff("-loop", "1", "-framerate", "25", "-i", str(face), "-i", str(work / "line.wav"), "-t", f"{seconds:.3f}", "-r", "25", "-vf", "scale=640:360,format=yuv420p", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(dest))
 def project_of(folder):
     return json.loads((Path(folder) / "project.json").read_text())
 def save_project(folder, data):
@@ -173,6 +190,7 @@ ffmpeg -y -hide_banner -loglevel error -f lavfi -i "color=c=0x${color}:s=160x90:
   -f lavfi -i "sine=frequency=440:sample_rate=48000:d=1" -shortest \\
   -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -metadata comment="take-$n" "$out"
 python3 -c 'import json,sys; json.dump({"keep":[[0.0,1.0]],"audio_start_s":0,"original_s":2.0}, open(sys.argv[1],"w"))' "${out%.*}.report.json"
+printf '[   0.0] Please remember the apple maybe.\\n' > "${out%.*}.transcript.txt"
 """)
     (edit / "pace.py").write_text("raise SystemExit(0)\n")
     (edit / "look.py").write_text("""import json, sys
@@ -203,7 +221,14 @@ print(json.dumps({"stage": "jumpcut"}))
     (graph / "build.py").write_text("raise SystemExit(0)\n")
     (graph / "cutouts.sh").write_text("#!/bin/bash\nexit 0\n")
     (graph / "render.sh").write_text("#!/bin/bash\nexit 1\n")
-    (emo / "energy.py").write_text("import sys\nraise SystemExit(1)\n")
+    (emo / "energy.py").write_text("""import pathlib, sys
+pathlib.Path(__file__).with_name("energy.args").write_text("\\n".join(sys.argv[1:]) + "\\n")
+raise SystemExit(1)
+""")
+    (emo / "lines.py").write_text("""import pathlib, sys
+pathlib.Path(__file__).with_name("lines.args").write_text("\\n".join(sys.argv[1:]) + "\\n")
+print("No line failed the heuristic. Keep the take.")
+""")
 def logic_checks():
     # Each check below is false on the code the review sent back.
     root = Path(tempfile.mkdtemp(prefix="talking-head-logic-"))
@@ -321,6 +346,7 @@ def logic_checks():
     call(stub, "init", str(src), "--dir", str(emo))
     data = project_of(emo); data["words"] = str(words); save_project(emo, data)
     call(stub, "--dir", str(emo), "cut")
+    call(stub, "--dir", str(emo), "pace")
     call(stub, "--dir", str(emo), "enable", "emotion", "--emotion", "warm")
     planted = emo / "05-emotion.mp4"
     shutil.copy(src, planted)
@@ -331,7 +357,18 @@ def logic_checks():
     save_project(emo, data)
     code, _, err = call(stub, "--dir", str(emo), "emotion", "--emotion", "warm")
     data = project_of(emo)
+    energy_path = stub / "talking-head-emotion/scripts/energy.args"
+    energy_args = energy_path.read_text().splitlines() if energy_path.is_file() else []
     note("failed_emotion", code == 1 and data["stages"]["emotion"]["output"] is None and data["stages"]["emotion"]["verdict"] is None and data["stages"]["emotion"].get("failure") == 1 and not planted.exists(), err)
+    note("emotion_energy_args", len(energy_args) >= 4 and energy_args[0].endswith("02-pace.mp4") and energy_args[1].endswith("05-emotion.mp4") and energy_args[2:] == ["--emotion", "warm"] and "--json" not in energy_args, "\n".join(energy_args))
+    code, _, err = call(stub, "--dir", str(emo), "emotion", "--rung", "2")
+    lines_path = stub / "talking-head-emotion/scripts/lines.args"
+    lines_args = lines_path.read_text().splitlines() if lines_path.is_file() else []
+    note("emotion_lines_pace", code == 0 and len(lines_args) >= 3 and lines_args[0].endswith("02-pace.transcript.txt") and lines_args[1:] == ["--emotion", "warm"] and Path(lines_args[0]).is_file() and "--json" not in lines_args, err + "\n" + "\n".join(lines_args))
+    call(stub, "--dir", str(emo), "disable", "pace")
+    code, _, err = call(stub, "--dir", str(emo), "emotion", "--rung", "2")
+    lines_args = lines_path.read_text().splitlines() if lines_path.is_file() else []
+    note("emotion_lines_cut", code == 0 and len(lines_args) >= 3 and lines_args[0].endswith("01-cut.transcript.txt") and lines_args[1:] == ["--emotion", "warm"] and "02-pace" not in lines_args[0], err + "\n" + "\n".join(lines_args))
     qdir = root / "qaproj"
     call(stub, "init", str(src), "--dir", str(qdir))
     fake = qdir / "not-a-video.txt"; fake.write_text("nope\n")
@@ -442,8 +479,9 @@ def main():
         body = json.loads(path.read_text())
         if isinstance(body, dict) and body.get("pass") is True and not any(key in body for key in MEASURED): fake.append(path.name)
     checks["no_fake_pass"] = fake == []
-    code, out, err = call(skills, "--dir", str(project), "emotion", "--emotion", "warm")
-    checks["missing_script"] = code == 2 and "energy.py" in err
+    regen = skills / "talking-head-emotion/scripts/regen.py"
+    code, out, err = call(skills, "--dir", str(project), "emotion", "--emotion", "warm", "--rung", "3")
+    checks["missing_script"] = code == 2 and "regen.py" in err and str(regen) in err
     guard_dir, guard_src = root / "guard", root / "guard" / "01-cut.mp4"
     guard_dir.mkdir(); shutil.copy(src, guard_src); guard_hash = sha(guard_src)
     call(skills, "init", str(guard_src), "--dir", str(guard_dir))
@@ -465,6 +503,25 @@ def main():
     checks["disabled_pace"] = code == 0 and data["stages"]["speed"]["input"].endswith("01-cut.mp4")
     names = " ".join(part.name for part in project.iterdir())
     checks["paths"] = "Name, Role.mov" in data["source"] and "My Project" in data["stages"]["speed"]["output"] and "Name, Role.mov" not in names
+    face = skills / "talking-head-edit/scripts/fixtures/face-front.jpg"
+    emo_root = root / "emotion-run"
+    emo_root.mkdir()
+    emo_src, emo_proj = emo_root / "face.mov", emo_root / "project"
+    emotion_clip(emo_src, face)
+    code_init, _, err_init = call(skills, "init", str(emo_src), "--dir", str(emo_proj))
+    code_on, _, err_on = call(skills, "--dir", str(emo_proj), "enable", "emotion", "--emotion", "warm")
+    code_run, _, err_run = call(skills, "--dir", str(emo_proj), "run", "--until", "emotion")
+    pace_json, verdict_path = emo_proj / "05-emotion.pace.json", emo_proj / "05-emotion-r1.json"
+    body = json.loads(verdict_path.read_text()) if verdict_path.is_file() else {}
+    disk = json.loads(pace_json.read_text()) if pace_json.is_file() else {}
+    checks["emotion_run"] = code_init == 0 and code_on == 0 and code_run == 0 and (emo_proj / "05-emotion.mp4").is_file() and pace_json.is_file() and body.get("recommended_rate") is not None and body.get("recommended_rate") == disk.get("recommended_rate") and str(body.get("pace", "")).endswith("05-emotion.pace.json")
+    if not checks["emotion_run"]: print("\n".join((err_init, err_on, err_run))[-2000:], file=sys.stderr)
+    code_lines, _, err_lines = call(skills, "--dir", str(emo_proj), "emotion", "--emotion", "warm", "--rung", "2")
+    lines_path = emo_proj / "05-emotion-r2.json"
+    lines_body = json.loads(lines_path.read_text()) if lines_path.is_file() else {}
+    transcript = lines_body.get("transcript") or ""
+    checks["emotion_lines"] = code_lines == 0 and transcript.endswith("02-pace.transcript.txt") and Path(transcript).is_file()
+    if not checks["emotion_lines"]: print(err_lines[-2000:], file=sys.stderr)
     verdict_out = {"pass": all(checks.values()), "checks": checks, "apples": [src_words.count("apple"), out_words.count("apple")], "f0_ratio": round(ratio, 3), "cut": [cut0, cut1], "frame_rate": rate(speed)}
     print(json.dumps(verdict_out))
     passed = sum(1 for value in checks.values() if value)
