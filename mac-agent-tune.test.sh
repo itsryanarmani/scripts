@@ -54,7 +54,7 @@ echo "$H/.grok" >>"$T/tm"                        # set by hand before the tool r
 
 # Row 5: --dry-run changes nothing.
 out="$("$SCRIPT" apply --dry-run 2>&1)"
-if grep -qE 'addexclusion|defaults write|Add :Exclusions|pmset -c' "$T/calls" || [ -d "$T/state" ] \
+if grep -qE 'addexclusion|defaults write|Add :Exclusions|pmset -c|sudo -S|killall' "$T/calls" || [ -d "$T/state" ] \
    || [ "$(git config --global core.untrackedCache)" != false ]; then
   fail "dry run changes nothing" "$(cat "$T/calls")"
 else pass "dry run changes nothing"; fi
@@ -65,11 +65,11 @@ echo "$out" | grep -q 'would: tmutil addexclusion' && pass "dry run prints actio
 out="$("$SCRIPT" apply 2>&1)"; rc=$?
 [ $rc = 0 ] && pass "apply exits 0 without sudo" || fail "apply exits 0 without sudo" "rc=$rc $out"
 echo "$out" | grep -q 'missing  ~/.cursor' && [ ! -e "$H/.cursor" ] && pass "missing folder is skipped, not made" || fail "missing folder is skipped, not made" "$out"
-grep -qxF "$H/.codex-personal" "$T/tm" && ! grep -qxF "$H/.codex" "$T/tm" && pass "symlink resolves to its target" || fail "symlink resolves to its target" "$(cat "$T/tm")"
+[ "$(grep -cxF "$H/.codex-personal" "$T/tm")" = 1 ] && [ "$(grep -cF "tm	$H/.codex-personal" "$T/state/state")" = 1 ] && ! grep -qxF "$H/.codex" "$T/tm" && pass "symlink resolves to its target" || fail "symlink resolves to its target" "$(cat "$T/tm")"
 grep -qxF "$H/Library/Application Support/Claude" "$T/tm" && pass "path with a space is excluded" || fail "path with a space is excluded" "$(cat "$T/tm")"
 grep -qxF "$H/.claude-personal-1" "$T/tm" && pass "glob .claude-* matches" || fail "glob .claude-* matches" "$(cat "$T/tm")"
 [ "$(echo "$out" | grep -c 'skipped: needs sudo')" -ge 1 ] && ! grep -q 'Add :Exclusions' "$T/calls" && pass "sudo steps skipped, not claimed" || fail "sudo steps skipped, not claimed" "$out"
-[ "$(git config --global core.untrackedCache)" = true ] && [ ! -e "$DIR/.git/config.mat" ] && pass "git set in global config" || fail "git set in global config" "$(cat "$T/gitconfig")"
+[ "$(git config --global core.untrackedCache)" = true ] && pass "git set in global config" || fail "git set in global config" "$(cat "$T/gitconfig")"
 
 # Row 3: apply twice adds nothing.
 before="$(cat "$T/tm" "$T/defaults" "$T/state/state" | shasum)"

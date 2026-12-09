@@ -39,11 +39,11 @@ BOTH=(
   ".cache" ".npm" ".bun" ".yarn" ".pnpm-store" ".rustup" ".cargo/registry"
   "Library/Developer/Xcode/DerivedData"
   "Library/Developer/CoreSimulator"
-  ".t3/worktrees" ".t3/scratch" ".t3/caches"
+  ".t3/caches"
 )
 # Excluded from Spotlight only. Worktrees can hold uncommitted work.
 SPOT_ONLY=(
-  "Documents/Personal/_wt"
+  "Documents/Personal/_wt" ".t3/worktrees" ".t3/scratch"
 )
 
 # domain key type value
@@ -75,7 +75,7 @@ expand() {
       rel="${p#"$H"/}"
       printf '%s\t%s\n' "$rel" "$(cd "$p" && pwd -P)"
     done
-  done
+  done | awk -F'\t' '$1=="MISSING" || !seen[$2]++'  # a symlink and its target are one folder
 }
 
 state_has() { [ -f "$STATE" ] && grep -qxF "$1" "$STATE"; }
@@ -97,7 +97,7 @@ run_sudo() {
 
 tm_excluded() { tmutil isexcluded "$1" 2>/dev/null | grep -q '\[Excluded\]'; }
 
-spot_list() { run_sudo "$PB" -c "Print :Exclusions" "$SPOT_PLIST" 2>/dev/null | sed -n 's/^ *\(\/.*\)$/\1/p'; }
+spot_list() { local DRY=0; run_sudo "$PB" -c "Print :Exclusions" "$SPOT_PLIST" 2>/dev/null | sed -n 's/^ *\(\/.*\)$/\1/p'; }
 
 do_tm() {
   local rel real
@@ -105,8 +105,10 @@ do_tm() {
   while IFS=$'\t' read -r rel real; do
     if [ "$rel" = MISSING ]; then say "  missing  ~/$real"; continue; fi
     if tm_excluded "$real"; then say "  ok       ~/$rel"; continue; fi
-    act tmutil addexclusion "$real" && state_add "tm\t$real" && say "  excluded ~/$rel"
+    if act tmutil addexclusion "$real"; then state_add "tm\t$real"; [ "$DRY" = 1 ] || say "  excluded ~/$rel"
+    else say "  FAILED   ~/$rel"; TM_RC=1; fi
   done < <(expand "${BOTH[@]}")
+  return "${TM_RC:-0}"
 }
 
 do_spotlight() {
@@ -123,7 +125,9 @@ do_spotlight() {
   while IFS=$'\t' read -r rel real; do
     [ "$rel" = MISSING ] && continue
     if printf '%s\n' "$have" | grep -qxF "$real"; then say "  ok       ~/$rel"; continue; fi
-    run_sudo "$PB" -c "Add :Exclusions: string $real" "$SPOT_PLIST" && state_add "spot\t$real" && changed=1 && say "  excluded ~/$rel"
+    if run_sudo "$PB" -c "Add :Exclusions: string $real" "$SPOT_PLIST"; then
+      state_add "spot\t$real"; changed=1; have="$have"$'\n'"$real"; [ "$DRY" = 1 ] || say "  excluded ~/$rel"
+    else say "  FAILED   ~/$rel"; return 1; fi
   done < <(expand "${BOTH[@]}" "${SPOT_ONLY[@]}")
   if [ "$changed" = 1 ]; then
     run_sudo killall mds 2>/dev/null; say "  restarted mds so it reads the new list"
@@ -168,7 +172,7 @@ do_ui() {
 
 cmd_apply() {
   local rc=0
-  do_tm
+  do_tm || rc=1
   do_spotlight || rc=$?
   do_power
   do_git
@@ -179,27 +183,34 @@ cmd_apply() {
 
 cmd_revert() {
   [ -f "$STATE" ] || { say "nothing to revert ($STATE not found)"; return 0; }
-  local kind a b c d keep="" i
+  local kind a b c d keep="" i ok spot_changed=0 line
   while IFS=$'\t' read -r kind a b c d; do
+    line="$(printf '%s\t' "$kind" "$a" "$b" "$c" "$d" | sed 's/\t*$//')"
+    ok=0
     case "$kind" in
-      tm) act tmutil removeexclusion "$a" ;;
-      git) if [ "$b" = - ]; then act git config --global --unset "$a"; else act git config --global "$a" "$b"; fi ;;
+      tm) act tmutil removeexclusion "$a" && ok=1 ;;
+      git) if [ "$b" = - ]; then act git config --global --unset "$a" && ok=1; else act git config --global "$a" "$b" && ok=1; fi ;;
       defaults)
-        if [ "$c" = - ]; then act defaults delete "$a" "$b" 2>/dev/null
-        else act defaults write "$a" "$b" "-$c" "$d"; fi ;;
+        if [ "$c" = - ]; then act defaults delete "$a" "$b" 2>/dev/null; ok=1
+        else act defaults write "$a" "$b" "-$c" "$d" && ok=1; fi ;;
       spot|pmset)
         if ! sudo_ok; then
           keep="$keep$(printf '%s\t%s' "$kind" "$a")"$'\n'; say "skipped: needs sudo: $kind $a"; continue
         fi
-        if [ "$kind" = pmset ]; then run_sudo pmset -c lowpowermode 1
+        if [ "$kind" = pmset ]; then run_sudo pmset -c lowpowermode 1 && ok=1
         else
-          i="$(spot_list | grep -nxF "$a" | head -1 | cut -d: -f1)"
-          [ -n "$i" ] && run_sudo "$PB" -c "Delete :Exclusions:$((i-1))" "$SPOT_PLIST"
+          while i="$(spot_list | grep -nxF "$a" | head -1 | cut -d: -f1)"; [ -n "$i" ]; do
+            run_sudo "$PB" -c "Delete :Exclusions:$((i-1))" "$SPOT_PLIST" || break
+            [ "$DRY" = 1 ] && break
+          done
+          [ -z "$i" ] || [ "$DRY" = 1 ] && ok=1 && spot_changed=1
         fi ;;
       *) continue ;;
     esac
-    say "reverted $kind $a${b:+ $b}"
+    if [ "$ok" = 1 ]; then say "reverted $kind $a${b:+ $b}"
+    else keep="$keep$line"$'\n'; say "FAILED to revert $kind $a"; fi
   done <"$STATE"
+  [ "$spot_changed" = 1 ] && run_sudo killall mds 2>/dev/null
   [ "$DRY" = 1 ] && return 0
   if [ -n "$keep" ]; then printf '%s' "$keep" >"$STATE"; else rm -f "$STATE"; fi
 }
@@ -208,17 +219,18 @@ json_str() { local s="${1//\\/\\\\}"; s="${s//\"/\\\"}"; printf '"%s"' "$s"; }
 
 cmd_status() {
   local rel real first=1 spot="" lpm swap
-  sudo_ok && spot="$(spot_list)"
+  local sp_ok=false
+  if sudo_ok && run_sudo test -r "$SPOT_PLIST"; then sp_ok=true; spot="$(spot_list)"; fi
   lpm="$(pmset -g custom 2>/dev/null | awk '/^AC Power/{ac=1;next} /^[A-Z]/{ac=0} ac && $1=="lowpowermode"{print $2; exit}')"
   swap="$(sysctl -n vm.swapusage 2>/dev/null | awk '{print $6}')"
   local out
-  out="{\"generated\":$(json_str "$(date -u +%FT%TZ)"),\"spotlight_readable\":$([ -n "$spot" ] && echo true || echo false),\"low_power_on_ac\":$(json_str "${lpm:-unknown}"),\"swap_used\":$(json_str "${swap:-unknown}"),\"folders\":["
+  out="{\"generated\":$(json_str "$(date -u +%FT%TZ)"),\"spotlight_readable\":$sp_ok,\"low_power_on_ac\":$(json_str "${lpm:-unknown}"),\"swap_used\":$(json_str "${swap:-unknown}"),\"folders\":["
   say "folder                                       time-machine  spotlight"
   while IFS=$'\t' read -r rel real; do
     [ "$rel" = MISSING ] && continue
     local tm=included sp=unknown
     tm_excluded "$real" && tm=excluded
-    if [ -n "$spot" ]; then sp=included; printf '%s\n' "$spot" | grep -qxF "$real" && sp=excluded; fi
+    if [ "$sp_ok" = true ]; then sp=included; printf '%s\n' "$spot" | grep -qxF "$real" && sp=excluded; fi
     printf '%-45s %-13s %s\n' "~/$rel" "$tm" "$sp"
     [ $first = 1 ] || out="$out,"; first=0
     out="$out{\"path\":$(json_str "~/$rel"),\"time_machine\":\"$tm\",\"spotlight\":\"$sp\"}"
@@ -232,8 +244,10 @@ cmd_status() {
   done
   out="$out}}"
   say "Low Power Mode on AC: ${lpm:-unknown}   swap used: ${swap:-unknown}"
-  [ -n "$spot" ] || say "spotlight column needs sudo"
-  if [ -n "$JSON" ]; then printf '%s\n' "$out" >"$JSON"; say "wrote $JSON"; fi
+  [ "$sp_ok" = true ] || say "spotlight column needs sudo"
+  if [ -n "$JSON" ]; then
+    mkdir -p "$(dirname "$JSON")" && printf '%s\n' "$out" >"$JSON" && say "wrote $JSON" || { say "could not write $JSON"; return 1; }
+  fi
 }
 
 # Proof that Spotlight skips an excluded folder: a control file in an
@@ -277,6 +291,6 @@ case "$sub" in
   revert) cmd_revert ;;
   verify) cmd_verify ;;
   --list) printf 'spotlight+time-machine: %s\n' "${BOTH[@]}"; printf 'spotlight only: %s\n' "${SPOT_ONLY[@]}" ;;
-  -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) say "unknown command: $sub"; exit 1 ;;
 esac
