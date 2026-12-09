@@ -1,16 +1,35 @@
 #!/usr/bin/env python3
-"""E2E for talking-head cut and pace.
+"""E2E for talking-head cut, pace, and speed. Failure modes first:
 
-A retake in beats.json is cut once: the source has two apples, the output one.
-A missing or broken beats file exits 2. A failed pace records no output.
-A new project enables cut and pace, and run --until pace finishes.
+1. No skills path. No TALKING_HEAD_SKILLS and no --skills: exit 2.
+2. Wrong order. speed before cut exits 2 and says wrong order.
+3. Retake once. beats.json "cut" drops the second apple. The output has one.
+   The source still has two, so a counter that always says one cannot pass.
+4. No fake pass. pass true only beside a measured field.
+5. Frame rate. A 25 fps source stays 25 fps. The filter is not fps=30.
+6. Pitch. Measured F0 stays within 8%. Control asetrate must move F0 more than 8%.
+7. Words. cut writes words.json. Disabled pace: speed reads 01-cut.mp4.
+8. Stale, overwrite, and a comma in the path.
+9. Failed stage. A non-zero exit records no output and no verdict. The old
+   files are deleted before the stage runs. Repro: pace once, then a pace.py
+   that exits 1. project.json must not keep 02-pace.mp4.
+10. Bad beats. pace --beats with a missing file, invalid JSON, or a non-object
+    exits 2. It must not exit 0 and ignore the path.
+11. New project. Only cut, pace, and speed start enabled. run --until speed
+    finishes on that project.
+12. Saved skills. --skills is stored in project.json and a later command
+    works with the variable unset.
+13. CI skip. When this e2e cannot run, the job summary says "not run".
+Needs ffmpeg, say, and TALKING_HEAD_SKILLS with tidy.sh and pace.py.
 No ffmpeg: print SKIP, write "not run" to the job summary, and exit 0.
 No say: the logic checks still run; the speech e2e is not run.
-Needs ffmpeg, say, and TALKING_HEAD_SKILLS with tidy.sh and pace.py.
 """
-import hashlib, json, os, re, shutil, subprocess, sys, tempfile
+import hashlib, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 TOOL = Path(__file__).resolve().with_name("talking-head")
+_loader = importlib.machinery.SourceFileLoader("thcli", str(TOOL))
+_spec = importlib.util.spec_from_loader("thcli", _loader)
+CLI = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(CLI)
 MEASURED = ("keep", "checks", "f0_ratio", "f0_before", "loudness_lufs", "samples", "flags", "planned_s")
 def write_not_run(reason, summary_path=None):
     # A skip is not a pass. The job summary has to say the e2e did not run.
@@ -32,6 +51,12 @@ def dur(path):
     return float(got.stdout.strip())
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def rate(path):
+    return subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", str(path)], text=True).strip()
+def f0(path):
+    got = CLI.median_f0(path)
+    if not got: raise SystemExit(f"not enough voiced frames in {path}")
+    return got
 def words_of(path):
     work = Path(tempfile.mkdtemp(prefix="th-words-"))
     ff("-i", str(path), "-vn", "-ac", "1", "-ar", "16000", str(work / "a.wav"))
@@ -116,7 +141,9 @@ def logic_checks():
         if not ok and err: print(f"{name}: {err[-800:]}", file=sys.stderr)
     summary = root / "summary.txt"
     written = write_not_run("no say", summary)
+    yml = (Path(__file__).resolve().parent / ".github/workflows/tests.yml").read_text()
     note("ci_not_run", summary.read_text().strip() == written and "pass" not in summary.read_text())
+    note("ci_summary", 'label="not run"' in yml)
     beats = root / "beats"
     call(stub, "init", str(src), "--dir", str(beats))
     code, _, err = call(stub, "--dir", str(beats), "pace", "--beats", str(beats / "beats-typo.json"))
@@ -128,7 +155,7 @@ def logic_checks():
     fresh = root / "fresh"
     call(stub, "init", str(src), "--dir", str(fresh))
     turned_on = {name for name, rec in project_of(fresh)["stages"].items() if rec.get("enabled")}
-    note("defaults", turned_on == {"cut", "pace"}, str(sorted(turned_on)))
+    note("defaults", turned_on == {"cut", "pace", "speed"}, str(sorted(turned_on)))
     code, _, err = call(stub, "--dir", str(fresh), "disable", "pace")
     note("disable", code == 0 and project_of(fresh)["stages"]["pace"]["enabled"] is False, err)
     saved = root / "saved"
@@ -153,7 +180,7 @@ def logic_checks():
     commands = [line.strip() for line in block.splitlines() if line.strip() and not line.strip().startswith("#")]
     want = [
         'talking-head init "Name, Role.mov" --dir project --skills "$TALKING_HEAD_SKILLS"',
-        "talking-head --dir project run --until pace",
+        "talking-head --dir project run --until speed",
         "talking-head --dir project pace --beats project/beats.json",
         "talking-head --dir project disable pace",
     ]
@@ -163,11 +190,11 @@ def logic_checks():
     code, _, err = call(stub, "init", str(clip), "--dir", str(example))
     data = project_of(example); data["words"] = str(words); save_project(example, data)
     (example / "beats.json").write_text("{}\n")
-    code_run, _, err_run = call(stub, "--dir", str(example), "run", "--until", "pace")
+    code_run, _, err_run = call(stub, "--dir", str(example), "run", "--until", "speed")
     code_pace, _, err_pace = call(stub, "--dir", str(example), "pace", "--beats", str(example / "beats.json"))
     code_off, _, err_off = call(stub, "--dir", str(example), "disable", "pace")
     data = project_of(example)
-    note("example_runs", commands == want and code == 0 and code_run == 0 and code_pace == 0 and code_off == 0 and (example / "02-pace.mp4").is_file() and data["stages"]["pace"]["enabled"] is False, "\n".join((err, err_run, err_pace, err_off, str(commands))))
+    note("example_runs", commands == want and code == 0 and code_run == 0 and code_pace == 0 and code_off == 0 and (example / "06-speed.mp4").is_file() and data["stages"]["pace"]["enabled"] is False, "\n".join((err, err_run, err_pace, err_off, str(commands))))
     return checks, root
 def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"): skip("no ffmpeg")
@@ -193,6 +220,8 @@ def main():
     checks["no_skills"] = code == 2 and "TALKING_HEAD_SKILLS" in err
     code, out, err = call(skills, "init", str(src), "--dir", str(project))
     checks["init"] = code == 0
+    code, out, err = call(skills, "--dir", str(project), "speed")
+    checks["wrong_order"] = code == 2 and "wrong order" in err
     code, out, err = call(skills, "--dir", str(project), "cut")
     data = json.loads((project / "project.json").read_text())
     checks["cut"] = code == 0 and (project / "01-cut.mp4").is_file()
@@ -207,6 +236,15 @@ def main():
     checks["pace"] = code == 0 and bool(keep)
     checks["apple_once"] = src_words.count("apple") == 2 and out_words.count("apple") == 1
     checks["kept_lines"] = "opening" in out_words and "closing" in out_words
+    code, out, err = call(skills, "--dir", str(project), "speed", "--rate", "1.1")
+    speed, verdict = project / "06-speed.mp4", json.loads((project / "06-speed.verdict.json").read_text())
+    ratio = f0(speed) / f0(src)
+    checks["speed"] = code == 0 and "atempo=1.1" in verdict["filter"] and "fps=30" not in verdict["filter"] and "pitch" not in verdict
+    checks["frame_rate"] = rate(src).startswith("25") and rate(speed) == rate(pace_mp4)
+    checks["pitch_kept"] = abs(ratio - 1) <= 0.08 and "f0_ratio" in verdict
+    control = root / "control-pitch.mov"
+    ff("-i", str(src), "-filter_complex", "[0:a]asetrate=48000*0.8,aresample=48000,atempo=1.25[a]", "-map", "0:v", "-map", "[a]", "-shortest", "-c:v", "libx264", "-crf", "18", "-c:a", "aac", str(control))
+    checks["control_moves_pitch"] = abs(f0(control) / f0(src) - 1) > 0.08
     fake = []
     for path in project.glob("*.json"):
         if path.name in ("project.json", "beats.json", "beats.used.json"): continue
@@ -224,14 +262,22 @@ def main():
     code, out, err = call(skills, "--dir", str(guard_dir), "cut")
     checks["no_overwrite"] = code == 2 and "source" in err and sha(guard_src) == guard_hash
     data = json.loads((project / "project.json").read_text())
-    pace_in = Path(data["stages"]["pace"]["input"])
-    pace_in.write_bytes(pace_in.read_bytes() + b"\x00")
+    speed_dur, speed_in = dur(speed), Path(data["stages"]["speed"]["input"])
+    shutil.copy(src, speed_in)
     code, out, err = call(skills, "--dir", str(project), "status")
     status = json.loads(out.strip().splitlines()[-1])
-    checks["stale"] = code == 1 and "pace" in status.get("stale", [])
+    checks["stale"] = code == 1 and "speed" in status.get("stale", [])
+    code, out, err = call(skills, "--dir", str(project), "speed", "--rate", "1.1")
+    checks["reads_new"] = code == 0 and dur(speed) > speed_dur + 0.4
+    data = json.loads((project / "project.json").read_text())
+    data["stages"]["pace"]["enabled"] = False
+    (project / "project.json").write_text(json.dumps(data, indent=2) + "\n")
+    code, out, err = call(skills, "--dir", str(project), "speed", "--rate", "1.1")
+    data = json.loads((project / "project.json").read_text())
+    checks["disabled_pace"] = code == 0 and data["stages"]["speed"]["input"].endswith("01-cut.mp4")
     names = " ".join(part.name for part in project.iterdir())
-    checks["paths"] = "Name, Role.mov" in data["source"] and "My Project" in data["stages"]["pace"]["output"] and "Name, Role.mov" not in names
-    verdict_out = {"pass": all(checks.values()), "checks": checks, "apples": [src_words.count("apple"), out_words.count("apple")], "cut": [cut0, cut1]}
+    checks["paths"] = "Name, Role.mov" in data["source"] and "My Project" in data["stages"]["speed"]["output"] and "Name, Role.mov" not in names
+    verdict_out = {"pass": all(checks.values()), "checks": checks, "apples": [src_words.count("apple"), out_words.count("apple")], "f0_ratio": round(ratio, 3), "cut": [cut0, cut1], "frame_rate": rate(speed)}
     print(json.dumps(verdict_out))
     passed = sum(1 for value in checks.values() if value)
     print(f"{passed} checks passed" if passed == len(checks) else f"{passed} of {len(checks)} checks passed")
