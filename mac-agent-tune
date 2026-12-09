@@ -127,11 +127,12 @@ do_spotlight() {
     if printf '%s\n' "$have" | grep -qxF "$real"; then say "  ok       ~/$rel"; continue; fi
     if run_sudo "$PB" -c "Add :Exclusions: string $real" "$SPOT_PLIST"; then
       state_add "spot\t$real"; changed=1; have="$have"$'\n'"$real"; [ "$DRY" = 1 ] || say "  excluded ~/$rel"
-    else say "  FAILED   ~/$rel"; return 1; fi
+    else say "  FAILED   ~/$rel"; SPOT_RC=1; fi
   done < <(expand "${BOTH[@]}" "${SPOT_ONLY[@]}")
   if [ "$changed" = 1 ]; then
     run_sudo killall mds 2>/dev/null; say "  restarted mds so it reads the new list"
   fi
+  return "${SPOT_RC:-0}"
 }
 
 do_power() {
@@ -250,28 +251,31 @@ cmd_status() {
   fi
 }
 
-# Proof that Spotlight skips an excluded folder: a control file in an
-# indexed folder must show up in mdfind, and a marker in an excluded folder
-# must not. No control hit means the test saw nothing: inconclusive.
+# Proof that Spotlight skips an excluded folder. Measured on macOS 27:
+# Spotlight indexes a new file in a visible folder within seconds, but not a
+# new file in a dot folder, excluded or not. So a marker in ~/.grok proves
+# nothing. The marker goes into a visible excluded folder, and the control
+# into ~/Documents. Both are looked up by kMDItemFSName (`mdfind -name` is
+# blind in dot folders). No control hit means the instrument saw nothing:
+# inconclusive, never pass.
+fs_hits() { mdfind "kMDItemFSName == '$1'" 2>/dev/null | wc -l | tr -d ' '; }
 cmd_verify() {
-  local ex ctl_dir="$H/Documents" tag marker control i found_c found_m
-  ex="$(expand .grok .cursor .claude .cache | awk -F'\t' '$1!="MISSING"{print $2; exit}')"
-  [ -n "$ex" ] || { say "verify: no excluded folder exists"; return 2; }
+  local ex ctl_dir="$H/Documents" tag marker control i found_c=0 found_m=0
+  ex="$(expand "${SPOT_ONLY[@]}" "${BOTH[@]}" | awk -F'\t' '$1!="MISSING" && $1 !~ /(^|\/)\./ && $1 !~ /^Library\// {print $2; exit}')"
+  [ -n "$ex" ] || { say "verify: inconclusive (no visible excluded folder exists)"; return 3; }
   tag="matverify$(date +%s)$$"
   marker="$ex/$tag-marker.txt"; control="$ctl_dir/$tag-control.txt"
   printf 'mac-agent-tune verify\n' >"$marker"; printf 'mac-agent-tune verify\n' >"$control"
   trap 'rm -f "$marker" "$control"' RETURN
-  found_c=0; found_m=0
-  for i in $(seq 1 ${MAT_VERIFY_TRIES:-30}); do
-    [ "$(mdfind -name "$tag-control" 2>/dev/null | wc -l)" -gt 0 ] && found_c=1
-    [ "$(mdfind -name "$tag-marker" 2>/dev/null | wc -l)" -gt 0 ] && found_m=1
-    [ $found_c = 1 ] && break
+  for i in $(seq 1 "${MAT_VERIFY_TRIES:-45}"); do
+    [ "$(fs_hits "$tag-control.txt")" -gt 0 ] && found_c=1 && break
     sleep 2
   done
-  [ $found_c = 1 ] && sleep 4 && [ "$(mdfind -name "$tag-marker" | wc -l)" -gt 0 ] && found_m=1
-  if [ $found_c = 0 ]; then say "verify: inconclusive (control file never indexed)"; return 3; fi
+  if [ $found_c = 0 ]; then say "verify: inconclusive (control file in $ctl_dir never indexed)"; return 3; fi
+  sleep 4  # the marker was written first, so it had at least as long
+  [ "$(fs_hits "$tag-marker.txt")" -gt 0 ] && found_m=1
   if [ $found_m = 1 ]; then say "verify: FAIL ($ex is still indexed)"; return 1; fi
-  say "verify: pass (control indexed, marker in $ex not indexed)"
+  say "verify: pass (control in $ctl_dir indexed, marker in $ex not indexed)"
 }
 
 sub="${1:-status}"; shift || true

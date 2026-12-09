@@ -24,7 +24,7 @@ cat >"$S/tmutil" <<'STUB'
 T="${MAT_T:?}"; echo "tmutil $*" >>"$T/calls"
 case "$1" in
   isexcluded) if grep -qxF "$2" "$T/tm"; then echo "[Excluded]    $2"; else echo "[Included]    $2"; fi ;;
-  addexclusion) grep -qxF "$2" "$T/tm" || echo "$2" >>"$T/tm" ;;
+  addexclusion) [ -n "${MAT_TM_FAIL:-}" ] && exit 1; grep -qxF "$2" "$T/tm" || echo "$2" >>"$T/tm" ;;
   removeexclusion) grep -vxF "$2" "$T/tm" >"$T/tm.n"; mv "$T/tm.n" "$T/tm" ;;
 esac
 STUB
@@ -89,6 +89,13 @@ grep -qxF "$H/.grok" "$T/tm" && pass "hand-set exclusion survives revert" || fai
 ! grep -qxF "$H/.codex-personal" "$T/tm" && pass "tool exclusions removed" || fail "tool exclusions removed" "$(cat "$T/tm")"
 [ "$(git config --global core.untrackedCache)" = false ] && [ -z "$(git config --global fetch.writeCommitGraph)" ] && pass "git restored" || fail "git restored" "$(cat "$T/gitconfig")"
 grep -qF 'NSGlobalDomain|NSWindowResizeTime|float|0.2' "$T/defaults" && ! grep -qF 'autohide-delay' "$T/defaults" && pass "defaults restored" || fail "defaults restored" "$(cat "$T/defaults")"
+
+# Row 14: a failing tmutil is reported, exits non-zero, records nothing.
+mkdir -p "$H/.gemini"; : >"$T/calls"
+out="$(MAT_TM_FAIL=1 "$SCRIPT" apply --no-ui 2>&1)"; rc=$?
+if [ $rc != 0 ] && echo "$out" | grep -q 'FAILED   ~/.gemini' && ! grep -qF "$H/.gemini" "$T/state/state" 2>/dev/null; then
+  pass "failed tmutil is reported and not recorded"
+else fail "failed tmutil is reported and not recorded" "rc=$rc $out"; fi
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
