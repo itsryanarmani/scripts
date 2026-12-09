@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# mac-agent-tune - keep a Mac fast when agent CLIs run on it all day.
+#
+# Agent homes (~/.claude, ~/.codex, ~/.cursor, ~/.grok ...) and package
+# caches change thousands of files an hour. Spotlight re-indexes each write
+# and Time Machine copies each changed file. Both cost CPU and SSD writes.
+#
+#   mac-agent-tune status [--json FILE]   show what is set now
+#   mac-agent-tune apply [--dry-run] [--no-ui] [--no-sudo]
+#   mac-agent-tune verify                 prove a Spotlight exclusion works
+#   mac-agent-tune revert [--dry-run]     undo what apply added
+#   mac-agent-tune --list                 print the folder lists
+#
+# Sudo steps (Spotlight, Low Power Mode) use `sudo -n`, or the password file
+# in MAT_SUDO_PASS_FILE. With neither, they are reported as skipped.
+# Failure modes: mac-agent-tune.failure-modes.md
+# shellcheck disable=SC2088  # "~/" is display text, not a path
+set -uo pipefail
+
+H="${MAT_HOME:-$HOME}"
+STATE_DIR="${MAT_STATE_DIR:-$H/.local/state/mac-agent-tune}"
+STATE="$STATE_DIR/state"
+SPOT_PLIST="${MAT_SPOTLIGHT_PLIST:-/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist}"
+PB=/usr/libexec/PlistBuddy
+
+# Excluded from Spotlight and Time Machine. Relative to $H. Globs allowed.
+BOTH=(
+  "Library/Caches"
+  "Library/pnpm"
+  "Library/Application Support/Claude"
+  "Library/Application Support/Codex"
+  "Library/Application Support/Cursor"
+  "Library/Application Support/Antigravity"
+  ".claude" ".claude-*"
+  ".codex" ".codex-*"
+  ".cursor"
+  ".gemini" ".gemini-*"
+  ".grok"
+  ".cache" ".npm" ".bun" ".yarn" ".pnpm-store" ".rustup" ".cargo/registry"
+  "Library/Developer/Xcode/DerivedData"
+  "Library/Developer/CoreSimulator"
+  ".t3/caches"
+)
+# Excluded from Spotlight only. Worktrees can hold uncommitted work.
+SPOT_ONLY=(
+  "Documents/Personal/_wt" ".t3/worktrees" ".t3/scratch"
+)
+
+# domain key type value
+UI_DEFAULTS=(
+  "NSGlobalDomain NSAutomaticWindowAnimationsEnabled bool false"
+  "NSGlobalDomain NSWindowResizeTime float 0.001"
+  "com.apple.dock autohide-delay float 0"
+  "com.apple.dock autohide-time-modifier float 0.15"
+  "com.apple.dock expose-animation-duration float 0.1"
+  "com.apple.desktopservices DSDontWriteNetworkStores bool true"
+  "com.apple.desktopservices DSDontWriteUsbStores bool true"
+)
+GIT_SETTINGS=(
+  "core.untrackedCache true"
+  "fetch.writeCommitGraph true"
+)
+
+DRY=0; NO_UI=0; NO_SUDO=0; JSON=""
+say() { printf '%s\n' "$*"; }
+act() { if [ "$DRY" = 1 ]; then say "would: $*"; return 0; fi; "$@"; }
+
+# Expand the globs. Print "rel<TAB>resolved" for each folder that exists.
+expand() {
+  local pat p rel IFS=$'\n'  # split nothing on spaces; globs still expand
+  for pat in "$@"; do
+    for p in "$H"/$pat; do
+      [ -e "$p" ] || { case "$pat" in *'*'*) ;; *) printf 'MISSING\t%s\n' "$pat" ;; esac; continue; }
+      [ -d "$p" ] || continue
+      rel="${p#"$H"/}"
+      printf '%s\t%s\n' "$rel" "$(cd "$p" && pwd -P)"
+    done
+  done | awk -F'\t' '$1=="MISSING" || !seen[$2]++'  # a symlink and its target are one folder
+}
+
+state_has() { [ -f "$STATE" ] && grep -qxF "$1" "$STATE"; }
+state_add() {
+  [ "$DRY" = 1 ] && return 0
+  local line; line="$(printf '%b' "$1")"
+  mkdir -p "$STATE_DIR"; state_has "$line" || printf '%s\n' "$line" >>"$STATE"
+}
+
+sudo_ok() {
+  [ "$NO_SUDO" = 1 ] && return 1
+  sudo -n true 2>/dev/null && return 0
+  [ -n "${MAT_SUDO_PASS_FILE:-}" ] && [ -r "$MAT_SUDO_PASS_FILE" ] && sudo -S -p '' true <"$MAT_SUDO_PASS_FILE" 2>/dev/null
+}
+run_sudo() {
+  if [ "$DRY" = 1 ]; then say "would: sudo $*"; return 0; fi
+  if sudo -n true 2>/dev/null; then sudo -n "$@"; else sudo -S -p '' "$@" <"$MAT_SUDO_PASS_FILE"; fi
+}
+
+tm_excluded() { tmutil isexcluded "$1" 2>/dev/null | grep -q '\[Excluded\]'; }
+
+spot_list() { local DRY=0; run_sudo "$PB" -c "Print :Exclusions" "$SPOT_PLIST" 2>/dev/null | sed -n 's/^ *\(\/.*\)$/\1/p'; }
+
+do_tm() {
+  local rel real
+  say "== Time Machine (no sudo)"
+  while IFS=$'\t' read -r rel real; do
+    if [ "$rel" = MISSING ]; then say "  missing  ~/$real"; continue; fi
+    if tm_excluded "$real"; then say "  ok       ~/$rel"; continue; fi
+    if act tmutil addexclusion "$real"; then state_add "tm\t$real"; [ "$DRY" = 1 ] || say "  excluded ~/$rel"
+    else say "  FAILED   ~/$rel"; TM_RC=1; fi
+  done < <(expand "${BOTH[@]}")
+  return "${TM_RC:-0}"
+}
+
+do_spotlight() {
+  say "== Spotlight (sudo)"
+  if ! sudo_ok; then say "  skipped: needs sudo"; return 0; fi
+  if [ "$DRY" = 0 ] && ! run_sudo test -r "$SPOT_PLIST"; then
+    say "  spotlight: unreadable $SPOT_PLIST (give the terminal Full Disk Access)"; return 2
+  fi
+  local have rel real changed=0
+  have="$(spot_list)"
+  if [ "$DRY" = 0 ] && ! run_sudo "$PB" -c "Print :Exclusions" "$SPOT_PLIST" >/dev/null 2>&1; then
+    run_sudo "$PB" -c "Add :Exclusions array" "$SPOT_PLIST"
+  fi
+  while IFS=$'\t' read -r rel real; do
+    [ "$rel" = MISSING ] && continue
+    if printf '%s\n' "$have" | grep -qxF "$real"; then say "  ok       ~/$rel"; continue; fi
+    if run_sudo "$PB" -c "Add :Exclusions: string $real" "$SPOT_PLIST"; then
+      state_add "spot\t$real"; changed=1; have="$have"$'\n'"$real"; [ "$DRY" = 1 ] || say "  excluded ~/$rel"
+    else say "  FAILED   ~/$rel"; SPOT_RC=1; fi
+  done < <(expand "${BOTH[@]}" "${SPOT_ONLY[@]}")
+  if [ "$changed" = 1 ]; then
+    run_sudo killall mds 2>/dev/null; say "  restarted mds so it reads the new list"
+  fi
+  return "${SPOT_RC:-0}"
+}
+
+do_power() {
+  say "== Power (sudo)"
+  local lpm
+  lpm="$(pmset -g custom 2>/dev/null | awk '/^AC Power/{ac=1;next} /^[A-Z]/{ac=0} ac && $1=="lowpowermode"{print $2; exit}')"
+  if [ "${lpm:-0}" = 0 ]; then say "  ok       Low Power Mode is off on AC"; return 0; fi
+  if ! sudo_ok; then say "  skipped: needs sudo (Low Power Mode is ON on AC power)"; return 0; fi
+  run_sudo pmset -c lowpowermode 0 && state_add "pmset\tlowpowermode" && say "  set      Low Power Mode off on AC (battery unchanged)"
+}
+
+do_git() {
+  say "== git (global)"
+  local kv k v cur
+  for kv in "${GIT_SETTINGS[@]}"; do
+    k="${kv% *}"; v="${kv#* }"
+    cur="$(git config --global --get "$k" 2>/dev/null || true)"
+    if [ "$cur" = "$v" ]; then say "  ok       $k=$v"; continue; fi
+    act git config --global "$k" "$v" && state_add "git\t$k\t${cur:--}" && say "  set      $k=$v"
+  done
+}
+
+do_ui() {
+  say "== UI animations and .DS_Store"
+  local line d k t v cur ct dock=0
+  for line in "${UI_DEFAULTS[@]}"; do
+    read -r d k t v <<<"$line"
+    cur="$(defaults read "$d" "$k" 2>/dev/null || true)"
+    case "$t:$v:$cur" in bool:true:1|bool:false:0) say "  ok       $d $k"; continue ;; esac
+    if [ "$t" = float ] && [ -n "$cur" ] && awk -v a="$cur" -v b="$v" 'BEGIN{exit !(a+0==b+0)}'; then say "  ok       $d $k"; continue; fi
+    ct="$(defaults read-type "$d" "$k" 2>/dev/null | awk '{print $3}')"
+    act defaults write "$d" "$k" "-$t" "$v" && state_add "defaults\t$d\t$k\t${ct:--}\t${cur:--}" && say "  set      $d $k=$v"
+    [ "$d" = com.apple.dock ] && dock=1
+  done
+  [ "$dock" = 1 ] && act killall Dock 2>/dev/null
+  return 0
+}
+
+cmd_apply() {
+  local rc=0
+  do_tm || rc=1
+  do_spotlight || rc=$?
+  do_power
+  do_git
+  [ "$NO_UI" = 1 ] || do_ui
+  [ "$DRY" = 1 ] && say "dry run: nothing changed"
+  return $rc
+}
+
+cmd_revert() {
+  [ -f "$STATE" ] || { say "nothing to revert ($STATE not found)"; return 0; }
+  local kind a b c d keep="" i ok spot_changed=0 line
+  while IFS=$'\t' read -r kind a b c d; do
+    line="$(printf '%s\t' "$kind" "$a" "$b" "$c" "$d" | sed 's/\t*$//')"
+    ok=0
+    case "$kind" in
+      tm) act tmutil removeexclusion "$a" && ok=1 ;;
+      git) if [ "$b" = - ]; then act git config --global --unset "$a" && ok=1; else act git config --global "$a" "$b" && ok=1; fi ;;
+      defaults)
+        if [ "$c" = - ]; then act defaults delete "$a" "$b" 2>/dev/null; ok=1
+        else act defaults write "$a" "$b" "-$c" "$d" && ok=1; fi ;;
+      spot|pmset)
+        if ! sudo_ok; then
+          keep="$keep$(printf '%s\t%s' "$kind" "$a")"$'\n'; say "skipped: needs sudo: $kind $a"; continue
+        fi
+        if [ "$kind" = pmset ]; then run_sudo pmset -c lowpowermode 1 && ok=1
+        else
+          while i="$(spot_list | grep -nxF "$a" | head -1 | cut -d: -f1)"; [ -n "$i" ]; do
+            run_sudo "$PB" -c "Delete :Exclusions:$((i-1))" "$SPOT_PLIST" || break
+            [ "$DRY" = 1 ] && break
+          done
+          [ -z "$i" ] || [ "$DRY" = 1 ] && ok=1 && spot_changed=1
+        fi ;;
+      *) continue ;;
+    esac
+    if [ "$ok" = 1 ]; then say "reverted $kind $a${b:+ $b}"
+    else keep="$keep$line"$'\n'; say "FAILED to revert $kind $a"; fi
+  done <"$STATE"
+  [ "$spot_changed" = 1 ] && run_sudo killall mds 2>/dev/null
+  [ "$DRY" = 1 ] && return 0
+  if [ -n "$keep" ]; then printf '%s' "$keep" >"$STATE"; else rm -f "$STATE"; fi
+}
+
+json_str() { local s="${1//\\/\\\\}"; s="${s//\"/\\\"}"; printf '"%s"' "$s"; }
+
+cmd_status() {
+  local rel real first=1 spot="" lpm swap
+  local sp_ok=false
+  if sudo_ok && run_sudo test -r "$SPOT_PLIST"; then sp_ok=true; spot="$(spot_list)"; fi
+  lpm="$(pmset -g custom 2>/dev/null | awk '/^AC Power/{ac=1;next} /^[A-Z]/{ac=0} ac && $1=="lowpowermode"{print $2; exit}')"
+  swap="$(sysctl -n vm.swapusage 2>/dev/null | awk '{print $6}')"
+  local out
+  out="{\"generated\":$(json_str "$(date -u +%FT%TZ)"),\"spotlight_readable\":$sp_ok,\"low_power_on_ac\":$(json_str "${lpm:-unknown}"),\"swap_used\":$(json_str "${swap:-unknown}"),\"folders\":["
+  say "folder                                       time-machine  spotlight"
+  while IFS=$'\t' read -r rel real; do
+    [ "$rel" = MISSING ] && continue
+    local tm=included sp=unknown
+    tm_excluded "$real" && tm=excluded
+    if [ "$sp_ok" = true ]; then sp=included; printf '%s\n' "$spot" | grep -qxF "$real" && sp=excluded; fi
+    printf '%-45s %-13s %s\n' "~/$rel" "$tm" "$sp"
+    [ $first = 1 ] || out="$out,"; first=0
+    out="$out{\"path\":$(json_str "~/$rel"),\"time_machine\":\"$tm\",\"spotlight\":\"$sp\"}"
+  done < <(expand "${BOTH[@]}" "${SPOT_ONLY[@]}")
+  out="$out],\"git\":{"
+  first=1
+  local kv k
+  for kv in "${GIT_SETTINGS[@]}"; do
+    k="${kv% *}"; [ $first = 1 ] || out="$out,"; first=0
+    out="$out$(json_str "$k"):$(json_str "$(git config --global --get "$k" 2>/dev/null || echo unset)")"
+  done
+  out="$out}}"
+  say "Low Power Mode on AC: ${lpm:-unknown}   swap used: ${swap:-unknown}"
+  [ "$sp_ok" = true ] || say "spotlight column needs sudo"
+  if [ -n "$JSON" ]; then
+    mkdir -p "$(dirname "$JSON")" && printf '%s\n' "$out" >"$JSON" && say "wrote $JSON" || { say "could not write $JSON"; return 1; }
+  fi
+}
+
+# Proof that Spotlight skips an excluded folder. Measured on macOS 27:
+# Spotlight indexes a new file in a visible folder within seconds, but not a
+# new file in a dot folder, excluded or not. So a marker in ~/.grok proves
+# nothing. The marker goes into a visible excluded folder, and the control
+# into ~/Documents. Both are looked up by kMDItemFSName (`mdfind -name` is
+# blind in dot folders). No control hit means the instrument saw nothing:
+# inconclusive, never pass.
+fs_hits() { mdfind "kMDItemFSName == '$1'" 2>/dev/null | wc -l | tr -d ' '; }
+cmd_verify() {
+  local ex ctl_dir="$H/Documents" tag marker control i found_c=0 found_m=0
+  ex="$(expand "${SPOT_ONLY[@]}" "${BOTH[@]}" | awk -F'\t' '$1!="MISSING" && $1 !~ /(^|\/)\./ && $1 !~ /^Library\// {print $2; exit}')"
+  [ -n "$ex" ] || { say "verify: inconclusive (no visible excluded folder exists)"; return 3; }
+  tag="matverify$(date +%s)$$"
+  marker="$ex/$tag-marker.txt"; control="$ctl_dir/$tag-control.txt"
+  printf 'mac-agent-tune verify\n' >"$marker"; printf 'mac-agent-tune verify\n' >"$control"
+  trap 'rm -f "$marker" "$control"' RETURN
+  for i in $(seq 1 "${MAT_VERIFY_TRIES:-45}"); do
+    [ "$(fs_hits "$tag-control.txt")" -gt 0 ] && found_c=1 && break
+    sleep 2
+  done
+  if [ $found_c = 0 ]; then say "verify: inconclusive (control file in $ctl_dir never indexed)"; return 3; fi
+  sleep 4  # the marker was written first, so it had at least as long
+  [ "$(fs_hits "$tag-marker.txt")" -gt 0 ] && found_m=1
+  if [ $found_m = 1 ]; then say "verify: FAIL ($ex is still indexed)"; return 1; fi
+  say "verify: pass (control in $ctl_dir indexed, marker in $ex not indexed)"
+}
+
+sub="${1:-status}"; shift || true
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1 ;;
+    --no-ui) NO_UI=1 ;;
+    --no-sudo) NO_SUDO=1 ;;
+    --json) JSON="${2:?--json needs a file}"; shift ;;
+    *) say "unknown flag: $1"; exit 1 ;;
+  esac
+  shift
+done
+case "$sub" in
+  status) cmd_status ;;
+  apply) cmd_apply ;;
+  revert) cmd_revert ;;
+  verify) cmd_verify ;;
+  --list) printf 'spotlight+time-machine: %s\n' "${BOTH[@]}"; printf 'spotlight only: %s\n' "${SPOT_ONLY[@]}" ;;
+  -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) say "unknown command: $sub"; exit 1 ;;
+esac
