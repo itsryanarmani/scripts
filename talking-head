@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""talking-head — cut, pace, then speed.
+"""talking-head — cut, pace, look, jumpcut, emotion, speed, graphics, qa.
     talking-head init SRC [--dir DIR] [--skills DIR]
     talking-head [--dir DIR] enable|disable STAGE
-    talking-head [--dir DIR] cut|pace|speed|status|run
-No retakes stage. A new project enables cut, pace, and speed.
-TALKING_HEAD_SKILLS or --skills DIR (saved in project.json, no default path).
-Missing script exits 2.
-Exit 0 done, 1 measured fail or stale status, 2 bad use.
+    talking-head [--dir DIR] cut|pace|look|jumpcut|emotion|speed|graphics|qa|status|run
+No retakes stage. A new project enables cut, pace, look, and speed.
+enable emotion requires --emotion NAME. TALKING_HEAD_SKILLS or --skills DIR
+(saved in project.json, no default path). Missing script exits 2.
+Exit 0 done, 1 measured fail, look flags, or stale, 2 bad use.
 """
 import json, os, shutil, struct, subprocess, sys, tempfile
 from pathlib import Path
-ORDER = ["cut", "pace", "speed"]
-ON = {"cut", "pace", "speed"}
+ORDER = ["cut", "pace", "look", "jumpcut", "emotion", "speed", "graphics", "qa"]
+# Off until someone turns them on. run --until qa can finish without them.
+ON = {"cut", "pace", "look", "speed"}
 REL = {
     "cut": ["talking-head-edit/scripts/tidy.sh"],
     "pace": ["talking-head-edit/scripts/pace.py", "talking-head-edit/scripts/tidy.sh"],
+    "look": ["talking-head-edit/scripts/look.py"],
+    "jumpcut": ["talking-head-jumpcut/scripts/jumpcut.py"],
+    "graphics": ["talking-head-graphics/scripts/prep.sh", "talking-head-graphics/scripts/build.py", "talking-head-graphics/scripts/cutouts.sh", "talking-head-graphics/scripts/render.sh"],
 }
+EMOTION = {1: "talking-head-emotion/scripts/energy.py", 2: "talking-head-emotion/scripts/lines.py", 3: "talking-head-emotion/scripts/regen.py"}
 NOMINAL = {"mid": 0.14, "clause": 0.22, "sentence": 0.38, "hold": 0.7}
-FLAGS = {"--beats", "--rate", "--until"}
+REPORT = {"cut": "01-cut.report.json", "pace": "02-pace.report.json"}
+FLAGS = {"--beats", "--rate", "--emphasis", "--emotion", "--rung", "--until"}
 def die(msg):
     print(msg, file=sys.stderr); sys.exit(2)
 def save(data, path):
@@ -84,6 +90,10 @@ def spawn(cmd):
     return subprocess.run(cmd).returncode
 def write_json(path, payload):
     path.write_text(json.dumps(payload, indent=2) + "\n"); return path
+def as_json(text):
+    try: got = json.loads(text)
+    except json.JSONDecodeError: return None
+    return got if isinstance(got, dict) else None
 def frame_rate(path):
     got = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", str(path)], capture_output=True, text=True)
     rate = got.stdout.strip()
@@ -141,7 +151,7 @@ def init(src, directory, skills):
     directory.mkdir(parents=True, exist_ok=True)
     dest = directory / "project.json"
     guard(src, dest)
-    data = {"source": str(src), "speed": 1.1, "beats": None, "words": None, "stages": {name: blank(name) for name in ORDER}}
+    data = {"source": str(src), "speed": 1.1, "emotion": None, "beats": None, "words": None, "stages": {name: blank(name) for name in ORDER}}
     chosen = skills or os.environ.get("TALKING_HEAD_SKILLS")
     if chosen: data["skills"] = skill_path(chosen)
     save(data, dest)
@@ -173,6 +183,18 @@ def stamp(report, video, stage):
     body["input"] = str(Path(video).resolve())
     body["input_token"] = token(video)
     write_json(report, body)
+def consumed_report(data, folder, stage):
+    # Pace re-runs on the source. Its report is the one to read while pace
+    # is on. With pace off, the cut file is the input, so use its report.
+    inp = latest_input(data, stage)
+    name = "pace" if data["stages"]["pace"].get("enabled", True) else "cut"
+    report = folder / REPORT[name]
+    if not report.is_file(): die(f"talking-head: the {name} report is missing: {report}")
+    try: body = json.loads(report.read_text())
+    except json.JSONDecodeError: die(f"talking-head: the {name} report is not valid JSON: {report}")
+    got = body.get("input_token") if isinstance(body, dict) else None
+    if got != token(inp): die(f"talking-head: {report} does not match the current input {inp}")
+    return report
 def stage_cut(data, path):
     tidy, inp, out = need("cut", REL["cut"][0]), Path(data["source"]), path.parent / "01-cut.mp4"
     report = path.parent / "01-cut.report.json"
@@ -212,6 +234,24 @@ def stage_pace(data, path, beats):
     data["beats"] = str(used)
     stamp(report, out, "pace")
     mark(data, path, "pace", src, out, report)
+def stage_look(data, path, accept):
+    script, inp = need("look", REL["look"][0]), latest_input(data, "look")
+    report, sheets = consumed_report(data, path.parent, "look"), path.parent / "03-look"
+    verdict = path.parent / "03-look.verdict.json"
+    forget(data, path, "look", verdict)
+    proc = subprocess.run([sys.executable, str(script), str(inp), "--report", str(report), "--out", str(sheets)], text=True, capture_output=True)
+    if proc.returncode not in (0, 1): failed(data, path, "look", inp, proc.returncode or 2, proc.stderr or proc.stdout, verdict)
+    payload = as_json(proc.stdout) or {"stage": "look", "status": "not checked"}
+    done = write_json(verdict, payload)
+    mark(data, path, "look", inp, None, done)  # sheets are for a person; the picture stays put
+    if proc.returncode == 0 or (proc.returncode == 1 and accept):
+        print(f"talking-head: read the face sheets in {sheets}. A thinking face is not flagged.", file=sys.stderr); return
+    bits = []
+    for flag in payload.get("flags") or []:
+        src = flag.get("source") or [flag.get("start"), flag.get("end")]
+        bits.append(f"{src[0]}-{src[1]}")
+    print(f"talking-head: look flagged {', '.join(bits) or 'a span'}. Add those source spans to beats.json \"cut\" and rerun pace. Read {sheets} for a thinking face. Pass --accept-look to continue.", file=sys.stderr)
+    sys.exit(1)
 def stage_speed(data, path, rate):
     rate = float(data.get("speed") or 1.1) if rate is None else float(rate)
     if not 1.05 <= rate <= 1.12: die("talking-head: speed rate must be from 1.05 to 1.12")
@@ -238,6 +278,61 @@ def stage_speed(data, path, rate):
         data["stages"]["speed"]["failure"] = 1
         save(data, path)
         sys.exit(1)
+def stage_jumpcut(data, path, emphasis):
+    # The keep list comes from the file this stage opens, not always pace.
+    script, inp, out = need("jumpcut", REL["jumpcut"][0]), latest_input(data, "jumpcut"), path.parent / "04-jumpcut.mp4"
+    report, verdict = consumed_report(data, path.parent, "jumpcut"), path.parent / "04-jumpcut.verdict.json"
+    guard(data["source"], out)
+    forget(data, path, "jumpcut", out, verdict)
+    cmd = [sys.executable, str(script), str(inp), str(out), "--report", str(report)]
+    if emphasis: cmd.extend(["--emphasis", emphasis])
+    proc = subprocess.run(cmd, text=True, capture_output=True)
+    if proc.returncode != 0: failed(data, path, "jumpcut", inp, proc.returncode, proc.stderr or proc.stdout, out, verdict)
+    payload = as_json(proc.stdout) or {"stage": "jumpcut", "status": "not checked"}
+    payload["report"] = str(report)
+    mark(data, path, "jumpcut", inp, out, write_json(verdict, payload))
+def stage_emotion(data, path, name, rungs):
+    if not name: die("talking-head: emotion needs --emotion NAME")
+    inp = latest_input(data, "emotion")
+    wanted = rungs or [1]
+    scripts = [(rung, need("emotion", EMOTION[rung])) for rung in wanted]
+    files = [path.parent / "05-emotion.mp4", *(path.parent / f"05-emotion-r{rung}.json" for rung in (1, 2, 3))]
+    forget(data, path, "emotion", *files)
+    data["emotion"] = name
+    out, done = None, None
+    for rung, script in scripts:
+        done = path.parent / f"05-emotion-r{rung}.json"
+        if rung == 3:
+            out = path.parent / "05-emotion.mp4"; guard(data["source"], out)
+            code = spawn([sys.executable, str(script), str(inp), str(out), "--emotion", name])
+        else:
+            out = inp; code = spawn([sys.executable, str(script), str(inp), "--emotion", name, "--json", str(done)])
+        if code != 0: failed(data, path, "emotion", inp, code, "", *files)
+    if done and not Path(done).is_file(): write_json(Path(done), {"stage": "emotion", "status": "not checked"})
+    mark(data, path, "emotion", inp, out, done)
+def stage_graphics(data, path):
+    prep, build, cutouts, render = [need("graphics", rel) for rel in REL["graphics"]]
+    inp, folder, out = latest_input(data, "graphics", "speed"), path.parent / "graphics", path.parent / "07-graphics.mp4"
+    verdict = path.parent / "07-graphics.verdict.json"
+    guard(data["source"], out)
+    forget(data, path, "graphics", out, verdict)
+    for cmd in (["bash", str(prep), str(inp), str(folder)], [sys.executable, str(build), str(folder)], ["bash", str(cutouts), str(inp), str(folder)]):
+        code = spawn(cmd)
+        if code != 0: failed(data, path, "graphics", inp, code, "", out, verdict)
+    pace = f"{float(data.get('speed') or 1.1):.4g}"
+    proc = subprocess.run(["bash", str(render), str(folder), str(out), "--pace", pace], text=True, capture_output=True)
+    if proc.returncode != 0: failed(data, path, "graphics", inp, proc.returncode, proc.stderr or "", out, verdict)
+    payload = as_json(proc.stdout) or {"stage": "graphics", "status": "not checked", "pace": float(pace)}
+    mark(data, path, "graphics", inp, out, write_json(verdict, payload))
+def stage_qa(data, path):
+    tool = Path(__file__).resolve().parent / "ad-audio-qa"
+    if not tool.is_file(): die(f"talking-head: missing stage script for qa: {tool}\nThe skill is not in this checkout. A parallel change may not be merged yet.")
+    inp, done = latest_input(data, "qa"), path.parent / "08-qa.verdict.json"
+    forget(data, path, "qa", done)
+    got = subprocess.run([sys.executable, str(tool), str(inp), "--out", str(done)])
+    if got.returncode != 0: failed(data, path, "qa", inp, got.returncode, "", done)
+    if not done.is_file(): write_json(done, {"stage": "qa", "status": "not checked"})
+    mark(data, path, "qa", inp, inp, done)
 def stage_status(data):
     stale, rows = [], []
     for name in ORDER:
@@ -247,16 +342,35 @@ def stage_status(data):
         rows.append({"stage": name, "enabled": rec.get("enabled", True), "output": rec.get("output"), "verdict": rec.get("verdict"), "stale": bad, "failure": rec.get("failure")})
         print(f"{name}\toutput={rec.get('output')}\tstale={str(bad).lower()}")
     print(json.dumps({"stale": stale, "stages": rows})); sys.exit(1 if stale else 0)
-def set_enabled(data, path, name, on):
+def set_enabled(data, path, name, on, flags):
     if name not in ORDER: die("talking-head: stage must be one of " + ", ".join(ORDER))
+    if on and name == "emotion":
+        emotion = (flags.get("--emotion") or [None])[-1]
+        if not emotion: die("talking-head: emotion needs --emotion NAME")
+        data["emotion"] = emotion
     data["stages"][name]["enabled"] = on
     save(data, path)
     print(f"{name}\tenabled={str(on).lower()}")
+def rungs_of(flags):
+    found = []
+    for item in flags.get("--rung") or []:
+        for bit in item.split(","):
+            if not bit: continue
+            try: rung = int(bit)
+            except ValueError: die("talking-head: --rung must be 1, 2, or 3")
+            if rung not in EMOTION: die("talking-head: --rung must be 1, 2, or 3")
+            found.append(rung)
+    return found
 def dispatch(cmd, data, path, flags):
     last = lambda key: (flags.get(key) or [None])[-1]
     if cmd == "cut": stage_cut(data, path)
     elif cmd == "pace": stage_pace(data, path, last("--beats"))
+    elif cmd == "look": stage_look(data, path, flags.get("--accept-look"))
     elif cmd == "speed": stage_speed(data, path, last("--rate"))
+    elif cmd == "jumpcut": stage_jumpcut(data, path, last("--emphasis"))
+    elif cmd == "emotion": stage_emotion(data, path, last("--emotion"), rungs_of(flags))
+    elif cmd == "graphics": stage_graphics(data, path)
+    elif cmd == "qa": stage_qa(data, path)
     elif cmd == "status": stage_status(data)
     else: die(f"talking-head: unknown command: {cmd}")
 def parse(argv):
@@ -268,7 +382,8 @@ def parse(argv):
         else: args.append(raw[i]); i += 1
     flags, i = {}, 0
     while i < len(args):
-        if args[i] in FLAGS and i + 1 < len(args): flags.setdefault(args[i], []).append(args[i + 1]); i += 2
+        if args[i] == "--accept-look": flags["--accept-look"] = True; i += 1
+        elif args[i] in FLAGS and i + 1 < len(args): flags.setdefault(args[i], []).append(args[i + 1]); i += 2
         else: i += 1
     return folder, skills, args, flags
 def main(argv):
@@ -283,12 +398,15 @@ def main(argv):
     bind_skills(data, path, skills)
     if cmd in ("enable", "disable"):
         if len(args) < 2: die(f"talking-head: {cmd} needs one of " + ", ".join(ORDER))
-        set_enabled(data, path, args[1], cmd == "enable"); return 0
+        set_enabled(data, path, args[1], cmd == "enable", flags); return 0
     if cmd == "run":
         until = (flags.get("--until") or [None])[-1]
         if until not in ORDER: die("talking-head: run needs --until and one of " + ", ".join(ORDER))
         for name in ORDER:
-            if data["stages"][name].get("enabled", True): dispatch(name, data, path, flags)
+            # render.sh --pace applies the rate. Running speed as well would speed the film twice.
+            if name == "speed" and data["stages"]["graphics"].get("enabled", True):
+                print("talking-head: graphics is enabled, so speed is skipped. render.sh --pace applies the rate.", file=sys.stderr)
+            elif data["stages"][name].get("enabled", True): dispatch(name, data, path, flags)
             if name == until: break
         return 0
     dispatch(cmd, data, path, flags); return 0
