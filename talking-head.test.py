@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""E2E for talking-head cut and pace.
+
+A retake in beats.json is cut once: the source has two apples, the output one.
+A missing or broken beats file exits 2. A failed pace records no output.
+A new project enables cut and pace, and run --until pace finishes.
+No ffmpeg: print SKIP, write "not run" to the job summary, and exit 0.
+No say: the logic checks still run; the speech e2e is not run.
+Needs ffmpeg, say, and TALKING_HEAD_SKILLS with tidy.sh and pace.py.
+"""
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+TOOL = Path(__file__).resolve().with_name("talking-head")
+MEASURED = ("keep", "checks", "f0_ratio", "f0_before", "loudness_lufs", "samples", "flags", "planned_s")
+def write_not_run(reason, summary_path=None):
+    # A skip is not a pass. The job summary has to say the e2e did not run.
+    line = f"talking-head e2e: not run ({reason})"
+    dest = summary_path or os.environ.get("GITHUB_STEP_SUMMARY")
+    if dest:
+        with open(dest, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    return line
+def skip(reason):
+    line = write_not_run(reason)
+    print("SKIP " + line)
+    print(json.dumps({"status": "not run", "reason": reason})); sys.exit(0)
+def ff(*args):
+    got = subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args], capture_output=True, text=True)
+    if got.returncode != 0: sys.stderr.write(got.stderr); raise SystemExit("ffmpeg failed")
+def dur(path):
+    got = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)], capture_output=True, text=True, check=True)
+    return float(got.stdout.strip())
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def words_of(path):
+    work = Path(tempfile.mkdtemp(prefix="th-words-"))
+    ff("-i", str(path), "-vn", "-ac", "1", "-ar", "16000", str(work / "a.wav"))
+    subprocess.check_call(["whisper", str(work / "a.wav"), "--model", os.environ.get("WHISPER_MODEL", "base.en"), "--language", "en", "--output_format", "txt", "--output_dir", str(work), "--verbose", "False"], stdout=subprocess.DEVNULL)
+    text = (work / "a.txt").read_text().lower(); shutil.rmtree(work, ignore_errors=True)
+    return re.findall(r"[a-z']+", text)
+def call(skills, *args, skills_on=True):
+    env = os.environ.copy(); env["WHISPER_MODEL"] = "base.en"
+    cmd = [sys.executable, str(TOOL)]
+    if skills_on:
+        env["TALKING_HEAD_SKILLS"] = str(skills); cmd.extend(["--skills", str(skills)])
+    else:
+        env.pop("TALKING_HEAD_SKILLS", None)
+    got = subprocess.run([*cmd, *args], env=env, capture_output=True, text=True)
+    return got.returncode, got.stdout, got.stderr
+def build_clip(dest):
+    work, spans, clock, order = dest.parent / "_build", {}, 0.0, []
+    work.mkdir()
+    def add(label, kind, text=None, seconds=0.0):
+        nonlocal clock
+        wav = work / f"{label}.wav"
+        if kind == "say":
+            subprocess.check_call(["say", "-o", str(work / f"{label}.aiff"), text])
+            ff("-i", str(work / f"{label}.aiff"), "-ar", "48000", "-ac", "1", str(wav))
+        else:
+            ff("-f", "lavfi", "-i", f"anullsrc=r=48000:cl=mono:d={seconds}", str(wav))
+        length = dur(wav); spans[label] = (clock, clock + length); clock += length; order.append(wav)
+    add("open", "say", "The opening line stays in the film.")
+    add("gap1", "gap", seconds=1.8)
+    add("keep", "say", "Please remember the apple.")
+    add("gap2", "gap", seconds=1.8)
+    add("drop", "say", "Please remember the apple.")
+    add("gap4", "gap", seconds=1.8)
+    add("close", "say", "The closing line stays in the film.")
+    ins = [arg for wav in order for arg in ("-i", str(wav))]
+    n = len(order)
+    ff(*ins, "-filter_complex", "".join(f"[{i}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1[a]", "-map", "[a]", str(work / "speech.wav"))
+    seconds = dur(work / "speech.wav")
+    ff("-i", str(work / "speech.wav"), "-f", "lavfi", "-i", f"anoisesrc=color=white:amplitude=0.02:sample_rate=48000:d={seconds + 1:.2f}",
+       "-filter_complex", "[0:a]volume=-12dB[s];[1:a]volume=-46dB[n];[s][n]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]",
+       "-map", "[a]", str(work / "mix.wav"))
+    seconds = dur(work / "mix.wav")
+    ff("-f", "lavfi", "-i", f"color=c=0x335577:s=640x360:r=25:d={seconds:.3f}", "-i", str(work / "mix.wav"), "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(dest))
+    return round(spans["drop"][0] - 0.15, 3), round(spans["drop"][1] + 0.15, 3)
+def project_of(folder):
+    return json.loads((Path(folder) / "project.json").read_text())
+def save_project(folder, data):
+    (Path(folder) / "project.json").write_text(json.dumps(data, indent=2) + "\n")
+def write_stubs(skills):
+    # Stand-ins so the failure modes do not need whisper or a face model.
+    edit = skills / "talking-head-edit/scripts"
+    edit.mkdir(parents=True)
+    (edit / "tidy.sh").write_text("""#!/bin/bash
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+out="$2"
+count="$here/tidy.count"
+n=0
+if [[ -f "$count" ]]; then n=$(cat "$count"); fi
+n=$((n + 1))
+echo "$n" > "$count"
+printf -v color "%02x%02x%02x" $((n % 200 + 20)) $((n % 150 + 30)) 90
+ffmpeg -y -hide_banner -loglevel error -f lavfi -i "color=c=0x${color}:s=160x90:r=25:d=1" \\
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:d=1" -shortest \\
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -metadata comment="take-$n" "$out"
+python3 -c 'import json,sys; json.dump({"keep":[[0.0,1.0]],"audio_start_s":0,"original_s":2.0}, open(sys.argv[1],"w"))' "${out%.*}.report.json"
+""")
+    (edit / "pace.py").write_text("raise SystemExit(0)\n")
+    (edit / "cpp2words.py").write_text("raise SystemExit(1)\n")
+def logic_checks():
+    # Each check below is false on the code the review sent back.
+    root = Path(tempfile.mkdtemp(prefix="talking-head-logic-"))
+    stub = root / "stub"
+    write_stubs(stub)
+    src = root / "src.mp4"
+    ff("-f", "lavfi", "-i", "color=c=0x224466:s=160x90:r=25:d=1", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=1", "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(src))
+    words = root / "words.json"
+    words.write_text(json.dumps({"segments": [{"words": [{"word": "hi", "start": 0.1, "end": 0.4}]}]}) + "\n")
+    checks = {}
+    def note(name, ok, err=""):
+        checks[name] = bool(ok)
+        if not ok and err: print(f"{name}: {err[-800:]}", file=sys.stderr)
+    summary = root / "summary.txt"
+    written = write_not_run("no say", summary)
+    note("ci_not_run", summary.read_text().strip() == written and "pass" not in summary.read_text())
+    beats = root / "beats"
+    call(stub, "init", str(src), "--dir", str(beats))
+    code, _, err = call(stub, "--dir", str(beats), "pace", "--beats", str(beats / "beats-typo.json"))
+    (beats / "bad.json").write_text("{")
+    code_bad, _, err_bad = call(stub, "--dir", str(beats), "pace", "--beats", str(beats / "bad.json"))
+    (beats / "list.json").write_text("[]\n")
+    code_list, _, err_list = call(stub, "--dir", str(beats), "pace", "--beats", str(beats / "list.json"))
+    note("beats_rejected", code == 2 and code_bad == 2 and code_list == 2 and "beats" in err and "beats" in err_bad and "beats" in err_list, err + err_bad + err_list)
+    fresh = root / "fresh"
+    call(stub, "init", str(src), "--dir", str(fresh))
+    turned_on = {name for name, rec in project_of(fresh)["stages"].items() if rec.get("enabled")}
+    note("defaults", turned_on == {"cut", "pace"}, str(sorted(turned_on)))
+    code, _, err = call(stub, "--dir", str(fresh), "disable", "pace")
+    note("disable", code == 0 and project_of(fresh)["stages"]["pace"]["enabled"] is False, err)
+    saved = root / "saved"
+    call(stub, "init", str(src), "--dir", str(saved))
+    remembered = project_of(saved).get("skills") == str(stub.resolve())
+    data = project_of(saved); data["words"] = str(words); save_project(saved, data)
+    code, _, err = call(stub, "--dir", str(saved), "cut", skills_on=False)
+    note("skills_saved", remembered and code == 0 and (saved / "01-cut.mp4").is_file(), err)
+    fail = root / "failpace"
+    call(stub, "init", str(src), "--dir", str(fail))
+    data = project_of(fail); data["words"] = str(words); save_project(fail, data)
+    call(stub, "--dir", str(fail), "cut")
+    call(stub, "--dir", str(fail), "pace")
+    pace_py = stub / "talking-head-edit/scripts/pace.py"
+    pace_py.write_text("raise SystemExit(1)\n")
+    code, _, err = call(stub, "--dir", str(fail), "pace")
+    data = project_of(fail)
+    note("failed_stage", code == 1 and data["stages"]["pace"]["output"] is None and data["stages"]["pace"]["verdict"] is None and data["stages"]["pace"].get("failure") == 1 and not (fail / "02-pace.mp4").exists() and not (fail / "02-pace.report.json").exists(), err)
+    pace_py.write_text("raise SystemExit(0)\n")
+    md = Path(__file__).resolve().with_name("talking-head.md").read_text()
+    block = md.split("```sh", 1)[1].split("```", 1)[0]
+    commands = [line.strip() for line in block.splitlines() if line.strip() and not line.strip().startswith("#")]
+    want = [
+        'talking-head init "Name, Role.mov" --dir project --skills "$TALKING_HEAD_SKILLS"',
+        "talking-head --dir project run --until pace",
+        "talking-head --dir project pace --beats project/beats.json",
+        "talking-head --dir project disable pace",
+    ]
+    example = root / "example"
+    clip = root / "Name, Role.mov"
+    shutil.copy(src, clip)
+    code, _, err = call(stub, "init", str(clip), "--dir", str(example))
+    data = project_of(example); data["words"] = str(words); save_project(example, data)
+    (example / "beats.json").write_text("{}\n")
+    code_run, _, err_run = call(stub, "--dir", str(example), "run", "--until", "pace")
+    code_pace, _, err_pace = call(stub, "--dir", str(example), "pace", "--beats", str(example / "beats.json"))
+    code_off, _, err_off = call(stub, "--dir", str(example), "disable", "pace")
+    data = project_of(example)
+    note("example_runs", commands == want and code == 0 and code_run == 0 and code_pace == 0 and code_off == 0 and (example / "02-pace.mp4").is_file() and data["stages"]["pace"]["enabled"] is False, "\n".join((err, err_run, err_pace, err_off, str(commands))))
+    return checks, root
+def main():
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"): skip("no ffmpeg")
+    checks, logic_root = logic_checks()
+    if not all(checks.values()):
+        print(json.dumps({"pass": False, "checks": checks}))
+        print(f"kept {logic_root}", file=sys.stderr); return 1
+    shutil.rmtree(logic_root, ignore_errors=True)
+    if not shutil.which("say"):
+        write_not_run("no say")
+        print(json.dumps({"pass": True, "checks": checks, "speech": "not run"}))
+        print(f"{sum(1 for v in checks.values() if v)} checks passed"); return 0
+    skills = Path(os.environ.get("TALKING_HEAD_SKILLS", ""))
+    tidy, pace = skills / "talking-head-edit/scripts/tidy.sh", skills / "talking-head-edit/scripts/pace.py"
+    if not tidy.is_file() or not pace.is_file():
+        print("talking-head e2e needs TALKING_HEAD_SKILLS with tidy.sh and pace.py", file=sys.stderr); return 1
+    root = Path(tempfile.mkdtemp(prefix="talking-head-e2e-"))
+    src = root / "My Takes" / "Name, Role.mov"; src.parent.mkdir(); cut0, cut1 = build_clip(src)
+    project, before = root / "My Project", sha(src)
+    project.mkdir(); (project / "beats.json").write_text(json.dumps({"cut": [[cut0, cut1]]}) + "\n")
+    code, out, err = call(skills, "init", str(src), "--dir", str(root / "bare"), skills_on=False)
+    code, out, err = call(skills, "--dir", str(root / "bare"), "cut", skills_on=False)
+    checks["no_skills"] = code == 2 and "TALKING_HEAD_SKILLS" in err
+    code, out, err = call(skills, "init", str(src), "--dir", str(project))
+    checks["init"] = code == 0
+    code, out, err = call(skills, "--dir", str(project), "cut")
+    data = json.loads((project / "project.json").read_text())
+    checks["cut"] = code == 0 and (project / "01-cut.mp4").is_file()
+    checks["words"] = bool(data.get("words")) and Path(data["words"]).is_file() and "segments" in Path(data["words"]).read_text()
+    checks["source_untouched"] = sha(src) == before
+    code, out, err = call(skills, "--dir", str(project), "pace", "--beats", str(project / "beats.json"))
+    pace_mp4, report = project / "02-pace.mp4", project / "02-pace.report.json"
+    if not pace_mp4.is_file():
+        print(err, file=sys.stderr); print(f"kept {root}", file=sys.stderr); return 1
+    src_words, out_words = words_of(src), words_of(pace_mp4)
+    keep = json.loads(report.read_text()).get("keep") if report.is_file() else None
+    checks["pace"] = code == 0 and bool(keep)
+    checks["apple_once"] = src_words.count("apple") == 2 and out_words.count("apple") == 1
+    checks["kept_lines"] = "opening" in out_words and "closing" in out_words
+    fake = []
+    for path in project.glob("*.json"):
+        if path.name in ("project.json", "beats.json", "beats.used.json"): continue
+        body = json.loads(path.read_text())
+        if isinstance(body, dict) and body.get("pass") is True and not any(key in body for key in MEASURED): fake.append(path.name)
+    checks["no_fake_pass"] = fake == []
+    bare_skills = root / "bare-skills"; bare_skills.mkdir()
+    side = root / "side"
+    call(skills, "init", str(src), "--dir", str(side))
+    code, out, err = call(bare_skills, "--dir", str(side), "cut")
+    checks["missing_script"] = code == 2 and "tidy.sh" in err
+    guard_dir, guard_src = root / "guard", root / "guard" / "01-cut.mp4"
+    guard_dir.mkdir(); shutil.copy(src, guard_src); guard_hash = sha(guard_src)
+    call(skills, "init", str(guard_src), "--dir", str(guard_dir))
+    code, out, err = call(skills, "--dir", str(guard_dir), "cut")
+    checks["no_overwrite"] = code == 2 and "source" in err and sha(guard_src) == guard_hash
+    data = json.loads((project / "project.json").read_text())
+    pace_in = Path(data["stages"]["pace"]["input"])
+    pace_in.write_bytes(pace_in.read_bytes() + b"\x00")
+    code, out, err = call(skills, "--dir", str(project), "status")
+    status = json.loads(out.strip().splitlines()[-1])
+    checks["stale"] = code == 1 and "pace" in status.get("stale", [])
+    names = " ".join(part.name for part in project.iterdir())
+    checks["paths"] = "Name, Role.mov" in data["source"] and "My Project" in data["stages"]["pace"]["output"] and "Name, Role.mov" not in names
+    verdict_out = {"pass": all(checks.values()), "checks": checks, "apples": [src_words.count("apple"), out_words.count("apple")], "cut": [cut0, cut1]}
+    print(json.dumps(verdict_out))
+    passed = sum(1 for value in checks.values() if value)
+    print(f"{passed} checks passed" if passed == len(checks) else f"{passed} of {len(checks)} checks passed")
+    if verdict_out["pass"]: shutil.rmtree(root, ignore_errors=True); return 0
+    print(f"kept {root}", file=sys.stderr); return 1
+if __name__ == "__main__":
+    sys.exit(main())
