@@ -1,0 +1,25 @@
+# mac-agent-tune failure modes
+
+Agent CLIs write to their home folders all day. Spotlight indexes each write,
+and Time Machine copies each changed file. `mac-agent-tune` stops both for
+agent homes, caches and package stores. It also turns off Low Power Mode on AC
+power, sets two git speed options, and makes the UI animations short.
+
+This file lists every way the tool can fail. The tests in
+`mac-agent-tune.test.sh` cover each row marked "tested".
+
+| # | Failure | Wanted behavior | Tested |
+|---|---|---|---|
+| 1 | A listed folder does not exist (no Cursor on this Mac). | Skip it and say `missing`. Never create it. | yes |
+| 2 | A folder is a symlink (`~/.codex` to `~/.codex-personal`). | Act on the resolved target. Report both paths. | yes |
+| 3 | `apply` runs twice. | The second run changes nothing and adds no duplicate Spotlight entry. | yes |
+| 4 | No sudo (no password, no `-n` access). | Do the no-sudo steps. Report each sudo step as `skipped: needs sudo`, never as done. Exit 0. | yes |
+| 5 | `--dry-run`. | Print every action. Change nothing: no `tmutil`, no `defaults`, no `git config`, no sudo. | yes |
+| 6 | Spotlight reads `VolumeConfiguration.plist` only at start. | Restart `mds` after a change, then check with `verify`. | no, needs sudo |
+| 7 | The plist is not readable even with sudo (no Full Disk Access). | Report `spotlight: unreadable`, exit 2, change nothing. | no, needs sudo |
+| 8 | A Spotlight exclusion is in the plist but does not work. | `verify` writes a marker file into an excluded folder and a control file into an indexed folder. It passes only when the control is found and the marker is not. If the control is not found, the result is `inconclusive`, not `pass`. | no, needs mds |
+| 9 | Excluding a folder from Time Machine loses data the user wants. | The default list holds only caches, agent homes and package stores. `--list` prints it. `revert` removes every exclusion this tool added. | yes |
+| 10 | `revert` removes an exclusion the user set by hand. | The tool records what it added in a state file and reverts only those. | yes |
+| 11 | Low Power Mode is turned off on battery too. | Use `pmset -c` (AC only). Battery keeps the user's choice. | no, needs sudo |
+| 12 | `git config` writes to a repo file. | Write only with `--global`. | yes |
+| 13 | `status --json` holds a secret or private file content. | It holds paths, flags and counts only. | yes |
