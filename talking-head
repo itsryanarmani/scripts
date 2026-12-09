@@ -44,8 +44,9 @@ def need(stage, rel):
 def guard(source, out):
     if Path(source).resolve() == Path(out).resolve(): die(f"talking-head: refusing to write over the source: {source}")
 def latest_input(data, stage, stop=None):
-    # Fall back only past a disabled stage. An enabled stage with no file
-    # is the one this stage must open, so stop and name it.
+    # Fall back past a disabled stage, and past one that finished without a
+    # new picture (look). An enabled stage that has not finished, or whose
+    # file is missing, stops the run.
     for prev in reversed(ORDER[:ORDER.index(stop or stage)]):
         rec = data["stages"][prev]
         if not rec.get("enabled", True):
@@ -53,6 +54,8 @@ def latest_input(data, stage, stop=None):
         out = rec.get("output")
         if out and Path(out).is_file():
             return Path(out)
+        if not out and rec.get("verdict") and not rec.get("failure"):
+            continue
         die(f"talking-head: {prev} is enabled but has no output; run {prev} first")
     return Path(data["source"])
 def drop(path):

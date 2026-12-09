@@ -15,8 +15,8 @@
 10. Failed stage. A non-zero exit records no output and no verdict. The old
     files are deleted before the stage runs. Repro: jumpcut once, pace again,
     then `jumpcut --emphasis not-json` exits 1. project.json must not keep
-    the old 04-jumpcut.mp4, status must not call it current, and speed must
-    read the new pace file. Graphics, emotion, and qa do the same.
+    the old 04-jumpcut.mp4, status must not call it current, and speed
+    exits 2 and names jumpcut. Graphics, emotion, and qa do the same.
 11. Bad beats. `pace --beats` with a missing file, invalid JSON, or a non-object
     exits 2. It must not exit 0 and ignore the path.
 12. New project. Only cut, pace, look, and speed start enabled. `enable emotion`
@@ -279,7 +279,8 @@ def logic_checks():
     code, _, err = call(stub, "--dir", str(fail), "pace")
     data = project_of(fail)
     note("failed_stage", code == 1 and data["stages"]["pace"]["output"] is None and data["stages"]["pace"]["verdict"] is None and data["stages"]["pace"].get("failure") == 1 and not (fail / "02-pace.mp4").exists() and not (fail / "02-pace.report.json").exists(), err)
-    # Cut's file is still there. Speed must not treat that as the input.
+    # Look sits between pace and speed. Turn it off so the empty stage is pace.
+    call(stub, "--dir", str(fail), "disable", "look")
     code_gap, _, err_gap = call(stub, "--dir", str(fail), "speed")
     note("enabled_gap", code_gap == 2 and "pace is enabled but has no output" in err_gap and not (fail / "06-speed.mp4").exists(), err_gap)
     pace_py.write_text("raise SystemExit(0)\n")
@@ -313,6 +314,7 @@ def logic_checks():
     call(stub, "init", str(src), "--dir", str(retake))
     data = project_of(retake); data["words"] = str(words); save_project(retake, data)
     call(stub, "--dir", str(retake), "enable", "jumpcut")
+    call(stub, "--dir", str(retake), "disable", "look")
     call(stub, "--dir", str(retake), "cut")
     call(stub, "--dir", str(retake), "pace")
     code, _, err = call(stub, "--dir", str(retake), "jumpcut")
@@ -327,11 +329,13 @@ def logic_checks():
     speed_code, _, speed_err = call(stub, "--dir", str(retake), "speed", "--rate", "1.1")
     data = project_of(retake)
     speed_in = data["stages"]["speed"].get("input") or ""
-    note("failed_jumpcut", code == 1 and data["stages"]["jumpcut"]["output"] is None and data["stages"]["jumpcut"]["verdict"] is None and data["stages"]["jumpcut"].get("failure") == 1 and not (retake / "04-jumpcut.mp4").exists() and not (retake / "04-jumpcut.verdict.json").exists() and status.get("stale") == [] and status_code == 0 and speed_code == 0 and speed_in.endswith("02-pace.mp4") and sha(speed_in) == new_pace and new_pace != old_jump, err + status_err + speed_err)
+    note("failed_jumpcut", code == 1 and data["stages"]["jumpcut"]["output"] is None and data["stages"]["jumpcut"]["verdict"] is None and data["stages"]["jumpcut"].get("failure") == 1 and not (retake / "04-jumpcut.mp4").exists() and not (retake / "04-jumpcut.verdict.json").exists() and status.get("stale") == [] and status_code == 0 and speed_code == 2 and "jumpcut is enabled but has no output" in speed_err and not (retake / "06-speed.mp4").exists() and new_pace != old_jump, err + status_err + speed_err)
     gfx = root / "gfx"
     call(stub, "init", str(src), "--dir", str(gfx))
     data = project_of(gfx); data["words"] = str(words); save_project(gfx, data)
     call(stub, "--dir", str(gfx), "cut")
+    call(stub, "--dir", str(gfx), "disable", "look")
+    call(stub, "--dir", str(gfx), "disable", "pace")
     call(stub, "--dir", str(gfx), "enable", "graphics")
     planted, verdict = gfx / "07-graphics.mp4", gfx / "07-graphics.verdict.json"
     shutil.copy(src, planted); verdict.write_text("{}\n")
@@ -347,6 +351,7 @@ def logic_checks():
     data = project_of(emo); data["words"] = str(words); save_project(emo, data)
     call(stub, "--dir", str(emo), "cut")
     call(stub, "--dir", str(emo), "pace")
+    call(stub, "--dir", str(emo), "disable", "look")
     call(stub, "--dir", str(emo), "enable", "emotion", "--emotion", "warm")
     planted = emo / "05-emotion.mp4"
     shutil.copy(src, planted)
@@ -376,6 +381,9 @@ def logic_checks():
     shutil.copy(src, old); verd.write_text('{"pass": true}\n')
     data = project_of(qdir)
     data["stages"]["cut"]["output"] = str(fake)
+    data["stages"]["pace"]["enabled"] = False
+    data["stages"]["look"]["enabled"] = False
+    data["stages"]["speed"]["enabled"] = False
     data["stages"]["qa"]["output"] = str(old)
     data["stages"]["qa"]["verdict"] = str(verd)
     save_project(qdir, data)
@@ -407,6 +415,7 @@ def logic_checks():
     call(stub, "init", str(src), "--dir", str(plain))
     call(stub, "--dir", str(plain), "disable", "cut")
     call(stub, "--dir", str(plain), "disable", "pace")
+    call(stub, "--dir", str(plain), "disable", "look")
     code, _, err = call(stub, "--dir", str(plain), "speed", "--rate", "1.1")
     data = project_of(plain)
     note("source_fallback", code == 0 and data["stages"]["speed"]["input"] == str(src.resolve()), err)
@@ -445,7 +454,7 @@ def main():
     code, out, err = call(skills, "init", str(src), "--dir", str(project))
     checks["init"] = code == 0
     code, out, err = call(skills, "--dir", str(project), "speed")
-    checks["wrong_order"] = code == 2 and "pace is enabled but has no output" in err
+    checks["wrong_order"] = code == 2 and "look is enabled but has no output" in err
     code, out, err = call(skills, "--dir", str(project), "cut")
     data = json.loads((project / "project.json").read_text())
     checks["cut"] = code == 0 and (project / "01-cut.mp4").is_file()
@@ -461,6 +470,7 @@ def main():
     checks["apple_once"] = src_words.count("apple") == 2 and out_words.count("apple") == 1
     checks["kept_lines"] = "opening" in out_words and "closing" in out_words
     jump = skills / "talking-head-jumpcut/scripts/jumpcut.py"
+    call(skills, "--dir", str(project), "disable", "look")
     code, out, err = call(skills, "--dir", str(project), "jumpcut")
     checks["jumpcut"] = (code == 0 and (project / "04-jumpcut.mp4").is_file()) if jump.is_file() else (code == 2 and str(jump) in err)
     checks["jumpcut_report"] = "FileNotFoundError" not in err and "02-pace.report.json" not in err
