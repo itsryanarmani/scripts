@@ -121,3 +121,10 @@ Use null for unavailable token counts or provider-reported charges.
 Do not estimate subscription costs as per-job spending without billing evidence.
 A status check duration is not an app build duration.
 Do not claim measured savings without comparable runs.
+
+Check the Release size settings before each archive.
+`ENABLE_TESTABILITY = YES` in Release keeps every function name in the binary, and Xcode skips stripping it.
+One app fell from 104 MB to 45 MB installed after the flag went off.
+Read `xcodebuild -showBuildSettings -configuration Release` for `ENABLE_TESTABILITY`, `STRIP_INSTALLED_PRODUCT`, `STRIP_STYLE`, `DEPLOYMENT_POSTPROCESSING` and `COPY_PHASE_STRIP`.
+Fix Release only, keep the dSYMs, and record the app thinning size report before and after.
+Prompt for an agent: "check ENABLE_TESTABILITY and STRIP_INSTALLED_PRODUCT in my Release build settings. if testability is on or stripping is off, fix it for Release only, keep dSYMs, then archive and tell me the size before and after".
