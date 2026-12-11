@@ -1,0 +1,8 @@
+{
+  "name": "Alex Example",
+  "role_at_org": "an AI researcher at a large tech company",
+  "benchmark_count": "12",
+  "benchmark_area": "agent failures",
+  "booking_link": "https://example.com/chat",
+  "target_venue": "NeurIPS 2027"
+}

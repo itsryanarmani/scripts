@@ -78,6 +78,7 @@ jobs:
           python3 apple-build-evidence.test.py
           python3 apple-push-evidence.test.py
           python3 apple-testflight-upload.test.py
+          python3 academic_collab/queue.test.py
 
       - name: Run hook install tests
         id: hook-install-tests
