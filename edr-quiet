@@ -189,7 +189,7 @@ cmd_offload() {
         [ \"\$n\" -gt 0 ]
       ") || { echo "  $out"; die "offload failed: nothing was mounted, so this build would write to the Mac"; }
       echo "  $out"
-      c_ok "Build output from this project now lands in the VM, not on the Mac."
+      c_ok "Build dirs mounted: ${out##*offloaded }; the rest still write to the Mac."
       echo "  Only dirs that already exist are mounted; a first .next or .turbo run still writes here."
       ;;
     off)
@@ -226,16 +226,19 @@ cmd_here() {
 # existing machine (2.2.5), so the ceiling is enforced inside the VM instead.
 cmd_limit() {
   local cpu="${1:-8}" mib="${2:-8192}" q m
-  [ "$mib" -ge 1024 ] 2>/dev/null || die "usage: edr-quiet limit <cpu> <mib>=1024 or more"
+  case "$cpu" in ''|*[!0-9]*) die "usage: edr-quiet limit <cpu>=1+ <mib>=1024 or more" ;; esac
+  [ "$cpu" -ge 1 ] 2>/dev/null || die "usage: edr-quiet limit <cpu>=1+ <mib>=1024 or more"
+  [ "$mib" -ge 1024 ] 2>/dev/null || die "usage: edr-quiet limit <cpu>=1+ <mib>=1024 or more"
+  local memg=$(( (mib + 1023) / 1024 ))
   [ "$(vm_state)" = running ] || cmd_up >/dev/null
   vm_exec bash -lc "sudo mkdir -p /etc/systemd/system/user.slice.d && \
-    printf '[Slice]\nCPUQuota=$((cpu * 100))%%\nMemoryMax=$((mib / 1024))G\n' | \
+    printf '[Slice]\nCPUQuota=$((cpu * 100))%%\nMemoryMax=${memg}G\n' | \
     sudo tee /etc/systemd/system/user.slice.d/50-edr-quiet.conf >/dev/null && sudo systemctl daemon-reload" \
     || die "could not write cgroup limits"
   q=$(vm_exec systemctl show user.slice -p CPUQuotaPerSecUSec 2>/dev/null | cut -d= -f2)
   m=$(vm_exec systemctl show user.slice -p MemoryMax 2>/dev/null | cut -d= -f2)
   echo "  enforced in VM: CPU=$q MemoryMax=$m bytes"
-  c_ok "VM capped at $cpu cores / $((mib / 1024)) GB; the Mac keeps the rest."
+  c_ok "VM capped at $cpu cores / $memg GB; the Mac keeps the rest."
 }
 
 cmd_status() {

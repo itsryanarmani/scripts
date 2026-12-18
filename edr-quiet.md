@@ -1,7 +1,7 @@
 # edr-quiet
 
 Stop a managed endpoint sensor from starving a developer Mac without touching the
-sensor, so the console still sees an online host.
+sensor: it stays installed, licensed and reporting.
 
 **Use when** an agent session, package install or build pins several cores and the
 CPU traces back to the security sensor, and the sensor cannot be uninstalled
@@ -33,8 +33,7 @@ the reproducible build directories; `user.slice` carries `CPUQuota`/`MemoryMax`.
 
 ## Measured ratios — read the metric, not the adjective
 
-Same burst each way — synthetic, each side writing to its own /tmp, so an upper
-bound rather than a measured session:
+Synthetic burst, each side writing to its own /tmp, so an upper bound:
 
 | Where | Wall | Sensor CPU |
 |---|---:|---:|
@@ -53,9 +52,8 @@ host events.
 
 The sensor is never uninstalled, unloaded, reconfigured or reprioritised — no root
 daemon, no driver, no injected library. Only the number of events it observes
-changes. The tool ships no unload command: stopping the sensor is the one visible
-mode, and it belongs to whoever accepts the console going offline.
-
+changes. The tool ships no unload command: stopping the sensor takes the console
+record offline, and that decision belongs to whoever accepts it.
 The traps — git-tracked dirs, mounts lost on VM restart, EBUSY on
 `rm -rf`, host tools reading an offloaded dir, and the rest — are in
 [edr-quiet.failure-modes.md](edr-quiet.failure-modes.md).

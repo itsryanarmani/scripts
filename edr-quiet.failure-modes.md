@@ -18,4 +18,3 @@ Each row names the failure, how it presents, and whether `edr-quiet.test.sh` cov
 | 12 | Host path the VM cannot see (file sharing off) | `edr-quiet here` refuses instead of guessing a path | yes (`vm_path_for`) |
 | 13 | Burst placeholder not substituted | The burst would write to `/eq.XXXXXX` at the filesystem root | yes |
 | 14 | Measuring only the first sensor process | A multi-process sensor looks idle when it is not | yes (sums all pids) |
-| 15 | `limit` on a running VM | OrbStack 2.2.5 accepts `machine.<name>.cpu` and never applies it; only the in-VM cgroup is real | no — documented in code |
