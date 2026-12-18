@@ -96,6 +96,12 @@ jobs:
           set -euo pipefail
           ./adopt-branch-pattern.test.sh
 
+      - name: Run edr-quiet tests
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ./edr-quiet.test.sh
+
       - name: Run rollout label tests
         id: rollout-label-tests
         if: ${{ !cancelled() }}
