@@ -19,9 +19,9 @@ every child process an agent spawns (~156,000 in four hours here) and scans ever
 file create, write, rename and delete in a build tree.
 
 One burst of 2,000 creates plus 300 spawns cost **6.0 s of sensor CPU** on a
-12-core Apple-silicon laptop on macOS 27, against **1.9 s of wall time** natively
-— and that 1.9 s already includes the sensor's own stalls. CPU and wall seconds
-are different currencies.
+12-core Apple-silicon laptop on macOS 27, against **1.9 s of wall time** natively.
+CPU and wall seconds are different currencies, and a Linux VM forks faster than
+macOS regardless of any sensor, so only the sensor-CPU column isolates it.
 
 Its **memory is not the problem**: ~416 MB resident on a 36 GB machine, a lower
 bound rather than a full accounting.
@@ -33,7 +33,8 @@ the reproducible build directories; `user.slice` carries `CPUQuota`/`MemoryMax`.
 
 ## Measured ratios — read the metric, not the adjective
 
-Same burst each way:
+Same burst each way — synthetic, each side writing to its own /tmp, so an upper
+bound rather than a measured session:
 
 | Where | Wall | Sensor CPU |
 |---|---:|---:|
@@ -52,8 +53,8 @@ host events.
 
 The sensor is never uninstalled, unloaded, reconfigured or reprioritised — no root
 daemon, no driver, no injected library. Only the number of events it observes
-changes. `edr-quiet off` gives a true zero and is the one visible mode: heartbeats
-stop and the console marks the host offline.
+changes. The tool ships no unload command: stopping the sensor is the one visible
+mode, and it belongs to whoever accepts the console going offline.
 
 The twelve traps — git-tracked dirs, mounts lost on VM restart, EBUSY on
 `rm -rf`, host tools reading an offloaded dir, and the rest — are in

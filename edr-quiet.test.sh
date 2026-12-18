@@ -85,23 +85,23 @@ total=$(sensor_cpu_cs)
 [ "$total" = "1000" ] && pass "sensor_cpu_cs sums processes (1000 cs)" \
                       || fail "sensor_cpu_cs" "want 1000, got $total"
 
-# 6. `off` with no sensor fails loudly.
-FALCONCTL="/nonexistent/falconctl"
-out=$(cmd_off 2>&1); rc=$?
-[ "$rc" -ne 0 ] && pass "off fails when no sensor is installed" \
-                || fail "off fails when no sensor is installed" "rc=$rc out=$out"
+# 6. A git-tracked build dir is SKIPPED, not mounted: a mount over it would make
+#    `git status` inside the VM lie, and a commit there could delete it.
+R="$T/repo"; mkdir -p "$R/node_modules"; echo x >"$R/node_modules/pkg.js"
+( cd "$R" && git init -q . && git add -A >/dev/null 2>&1 \
+  && git -c user.email=t@t -c user.name=t commit -qm init >/dev/null 2>&1 )
+SAVED="$OFFLOAD_DIRS"; HERE="$PWD"; cd "$R"
+out=$(cmd_offload on 2>&1); cd "$HERE"
+case "$out" in
+  *"tracked by git"*) pass "tracked dir is skipped with a warning" ;;
+  *) fail "tracked dir is skipped with a warning" "got: $out" ;;
+esac
+[ "$OFFLOAD_DIRS" = "$SAVED" ] && pass "skipping does not mutate the default list" \
+  || fail "skipping does not mutate the default list" "now: $OFFLOAD_DIRS"
 
 # 7. Unknown commands exit 2 and print usage.
 EDR_QUIET_LIB= ./edr-quiet bogus >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 2 ] && pass "unknown command exits 2" || fail "unknown command exits 2" "rc=$rc"
-
-# 8. A git-tracked build dir must warn: a mount over it makes git status lie.
-R="$T/repo"; mkdir -p "$R/node_modules"; echo x >"$R/node_modules/pkg.js"; ( cd "$R" && git init -q . \
-  && git add -A >/dev/null 2>&1 && git -c user.email=t@t -c user.name=t commit -qm init >/dev/null 2>&1 )
-out=$( cd "$R" && cmd_offload on 2>&1 )
-echo "$out" | grep -q 'git-tracked' \
-  && pass "offload warns on a git-tracked dir" \
-  || fail "offload warns on a git-tracked dir" "no warning in: $out"
 
 echo
 echo "$PASS passed, $FAIL failed"
