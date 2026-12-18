@@ -185,11 +185,11 @@ cmd_offload() {
           sudo mkdir -p \"\$R/\$d\" && sudo chown \$(id -u):\$(id -g) \"\$R/\$d\" || continue
           sudo mount --bind \"\$R/\$d\" \"\$P/\$d\" && n=\$((n+1))
         done
-        echo \"offloaded \$n dir(s) for \$P\"
+        echo \"\$n\"
         [ \"\$n\" -gt 0 ]
       ") || { echo "  $out"; die "offload failed: nothing was mounted, so this build would write to the Mac"; }
       echo "  $out"
-      c_ok "Build dirs mounted: ${out##*offloaded }; the rest still write to the Mac."
+      c_ok "Build dirs mounted in the VM: $out. The rest still write to the Mac."
       echo "  Only dirs that already exist are mounted; a first .next or .turbo run still writes here."
       ;;
     off)
@@ -229,6 +229,7 @@ cmd_limit() {
   case "$cpu" in ''|*[!0-9]*) die "usage: edr-quiet limit <cpu>=1+ <mib>=1024 or more" ;; esac
   [ "$cpu" -ge 1 ] 2>/dev/null || die "usage: edr-quiet limit <cpu>=1+ <mib>=1024 or more"
   [ "$mib" -ge 1024 ] 2>/dev/null || die "usage: edr-quiet limit <cpu>=1+ <mib>=1024 or more"
+  cpu=$((10#$cpu)); mib=$((10#$mib))  # 08 and 010 are decimal here, not octal
   local memg=$(( (mib + 1023) / 1024 ))
   [ "$(vm_state)" = running ] || cmd_up >/dev/null
   vm_exec bash -lc "sudo mkdir -p /etc/systemd/system/user.slice.d && \
