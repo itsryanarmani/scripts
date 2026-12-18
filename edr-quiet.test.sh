@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# edr-quiet: rows marked "tested" in edr-quiet.failure-modes.md.
+# Offline and OS-independent: stub orbctl/ps/pgrep, no VM, no macOS.
+set -uo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT="${EQ_UNDER_TEST:-$DIR/edr-quiet}"
+PASS=0; FAIL=0
+pass() { echo "ok - $1"; PASS=$((PASS+1)); }
+fail() { echo "FAIL - $1"; echo "  $2"; FAIL=$((FAIL+1)); }
+
+T="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/eq-test.XXXXXX")" && pwd -P)"
+trap 'rm -rf "$T"' EXIT
+S="$T/bin"; mkdir -p "$S"
+
+# orbctl stub: one running machine, and it "can see" anything under /tmp.
+cat >"$S/orbctl" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  list) printf 'edr-vm  running  ubuntu  noble  arm64  2.0 GB  10.0.0.9\n' ;;
+  run)  shift; while [ "$1" = "-m" ]; do shift 2; done
+        case "$1" in
+          test) shift; [ -e "$2" ] || case "$2" in /mnt/mac*) [ -e "${2#/mnt/mac}" ] || exit 1;; esac; exit 0 ;;
+          *) echo "stub-run $*" ;;
+        esac ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$S/orbctl"
+export PATH="$S:$PATH"
+
+# ps/pgrep stubs so sensor_cpu_cs is deterministic: one process, 0:10.00 of CPU.
+cat >"$S/pgrep" <<'STUB'
+#!/usr/bin/env bash
+echo 4242
+STUB
+cat >"$S/ps" <<'STUB'
+#!/usr/bin/env bash
+echo "0:10.00"
+STUB
+chmod +x "$S/pgrep" "$S/ps"
+
+# 1. cputime parsing: MM:SS.cc and HH:MM:SS.cc must both convert to centiseconds.
+cpu_case() {
+  local input="$1" want="$2" got
+  got=$(printf '%s\n' "$input" | _cpu_cs)
+  [ "$got" = "$want" ] && pass "cputime '$input' -> $want cs" \
+                       || fail "cputime '$input'" "want $want, got $got"
+}
+
+# 2. Path mapping: a host path the VM cannot see must fail, not guess.
+path_case() {
+  local got
+  got=$(vm_path_for "${1:-/tmp}" 2>/dev/null)
+  [ "$got" = "$2" ] && pass "vm_path_for ${1:-/tmp} -> $2" || fail "vm_path_for ${1:-/tmp}" "got '$got'"
+}
+
+# shellcheck disable=SC1090
+EDR_QUIET_LIB=1 source "$SCRIPT"
+
+cpu_case "0:00.05" 5
+cpu_case "216:54.92" 1301492
+cpu_case "1:02:03.50" 372350
+
+path_case /tmp /tmp
+
+# 3. A burst must not run in an undefined TARGET: the placeholder is substituted
+#    by the caller. A missing substitution would write to "/eq.XXXXXX".
+if burst_script | head -2 | grep -q 'TARGET/eq.XXXXXX'; then
+  pass "burst_script keeps the TARGET placeholder"
+else
+  fail "burst_script keeps the TARGET placeholder" "placeholder missing"
+fi
+
+# 4. The offload list must cover the reproducible build dirs and never source.
+case " $OFFLOAD_DIRS " in
+  *" node_modules "*) pass "offload list includes node_modules" ;;
+  *) fail "offload list includes node_modules" "$OFFLOAD_DIRS" ;;
+esac
+case " $OFFLOAD_DIRS " in
+  *" src "*) fail "offload list excludes src" "src must stay on the host" ;;
+  *) pass "offload list excludes src" ;;
+esac
+
+# 5. Sensor CPU is summed across every matching process, not just the first.
+export MATCH="stub"
+total=$(sensor_cpu_cs)
+[ "$total" = "1000" ] && pass "sensor_cpu_cs sums processes (1000 cs)" \
+                      || fail "sensor_cpu_cs" "want 1000, got $total"
+
+# 6. `off` with no sensor installed must fail loudly instead of claiming success.
+FALCONCTL="/nonexistent/falconctl"
+out=$(cmd_off 2>&1); rc=$?
+[ "$rc" -ne 0 ] && pass "off fails when no sensor is installed" \
+                || fail "off fails when no sensor is installed" "rc=$rc out=$out"
+
+# 7. Unknown commands exit 2 and print usage.
+EDR_QUIET_LIB= ./edr-quiet bogus >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 2 ] && pass "unknown command exits 2" || fail "unknown command exits 2" "rc=$rc"
+
+echo
+echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

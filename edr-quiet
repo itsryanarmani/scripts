@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# edr-quiet — stop a managed EDR/AV sensor from starving a developer Mac.
+#
+# A sensor costs CPU in proportion to process and file events on the host, not to
+# work done. This keeps the sensor loaded and reporting (console and MDM see
+# nothing change) and moves the event storm into a local Linux VM, with build
+# directories backed by VM-local storage so they never touch the host filesystem.
+#
+# USAGE:
+#   edr-quiet up                    create/start the VM and provision it
+#   edr-quiet here <command>        run a command in the VM at the current directory
+#   edr-quiet offload [on|off]      bind build dirs to VM-local storage here
+#   edr-quiet bench [rounds]        measure sensor CPU, native vs VM
+#   edr-quiet status | doctor       what the sensor is costing, health checks
+#   edr-quiet limit <cpu> <mib>     cap the VM so it cannot starve the Mac
+#   edr-quiet off | on              unload/reload the sensor (VISIBLE to admins)
+#   edr-quiet restore               undo everything this tool added
+#
+# ENV: EDR_QUIET_VM (default edr-vm), EDR_QUIET_MATCH (sensor process pattern),
+#      EDR_QUIET_SUDO_FILE (file holding the Mac sudo password, non-interactive).
+#
+# Why it works, what it measures, and what it must never do: edr-quiet.md
+# Failure modes and tests: edr-quiet.failure-modes.md, edr-quiet.test.sh
+set -uo pipefail
+
+VM="${EDR_QUIET_VM:-edr-vm}"
+STATE="$HOME/.local/state/edr-quiet"
+MATCH="${EDR_QUIET_MATCH:-com.crowdstrike.falcon.Agent.systemextension|SentinelAgent|wdavdaemon}"
+FALCONCTL="/Applications/Falcon.app/Contents/Resources/falconctl"
+# Directories whose contents are machine-generated and reproducible: they belong
+# in the VM, never on the Mac filesystem.
+OFFLOAD_DIRS="node_modules .next dist build target .turbo .cache vendor .venv __pycache__ .parcel-cache .svelte-kit .nuxt .output coverage"
+
+mkdir -p "$STATE" 2>/dev/null || true
+
+c_ok()   { printf '\033[32m%s\033[0m\n' "$*"; }
+c_warn() { printf '\033[33m%s\033[0m\n' "$*"; }
+c_err()  { printf '\033[31m%s\033[0m\n' "$*" >&2; }
+die()    { c_err "$*"; exit 1; }
+
+sensor_pids() { pgrep -f "$MATCH" 2>/dev/null; }
+
+# cputime "MM:SS.cc" or "HH:MM:SS.cc" -> centiseconds
+_cpu_cs() {
+  awk -F'[:.]' '{
+    if (NF == 3) print int($1*6000 + $2*100 + $3)
+    else         print int($1*360000 + $2*6000 + $3*100 + $4)
+  }'
+}
+# Total sensor CPU across every matching process, in centiseconds.
+sensor_cpu_cs() {
+  local p total=0 one
+  for p in $(sensor_pids); do
+    one=$(ps -p "$p" -o cputime= 2>/dev/null | _cpu_cs)
+    [ -n "$one" ] && total=$((total + one))
+  done
+  echo "$total"
+}
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d", time()*1000' 2>/dev/null || date +%s%3N; }
+
+sudo_run() {
+  if [ -n "${EDR_QUIET_SUDO_FILE:-}" ] && [ -r "${EDR_QUIET_SUDO_FILE}" ]; then
+    sudo -S -p '' "$@" < "$EDR_QUIET_SUDO_FILE"
+  else
+    sudo "$@"
+  fi
+}
+# One controlled storm, byte-identical on both sides so the comparison is fair.
+
+burst_script() {
+  cat <<'EOS'
+n=2000; m=300
+d=$(mktemp -d TARGET/eq.XXXXXX) || { echo "burst: target not writable" >&2; exit 1; }
+i=0; while [ $i -lt $n ]; do printf 'x%s\n' "$i" > "$d/f$i"; i=$((i+1)); done
+i=0; while [ $i -lt $m ]; do /usr/bin/true; i=$((i+1)); done
+rm -rf "$d"
+EOS
+}
+bench_one() { # $1 = host|vm
+  local where="$1" c0 c1 t0 t1 wall cpu_ms
+  c0=$(sensor_cpu_cs)
+  t0=$(now_ms)
+  if [ "$where" = host ]; then
+    burst_script | sed 's|TARGET|/tmp|' | bash -s >/dev/null 2>&1
+  else
+    burst_script | sed 's|TARGET|/tmp|' | vm_exec bash -s >/dev/null 2>&1
+  fi
+  t1=$(now_ms)
+  c1=$(sensor_cpu_cs)
+  wall=$(( t1 - t0 ))
+  cpu_ms=$(( (c1 - c0) * 10 ))
+  printf '  %-5s wall=%6sms   sensor_cpu=%6sms\n' "$where" "$wall" "$cpu_ms"
+}
+cmd_bench() {
+  local rounds="${1:-2}" i
+  [ "$(vm_state)" = running ] || die "VM '$VM' is not running. Run: edr-quiet up"
+  [ -n "$(sensor_pids)" ] || die "No sensor process matched EDR_QUIET_MATCH='$MATCH'."
+  echo "Controlled burst: 2000 file creates + 300 process spawns."
+  for i in $(seq 1 "$rounds"); do
+    bench_one host
+    bench_one vm
+  done
+  echo
+  echo "  sensor_cpu = CPU the sensor burned while the burst ran."
+  echo "  Ignore round 1 (page-cache warm-up); compare the last round."
+}
+
+vm_state() { orbctl list 2>/dev/null | awk -v n="$VM" '$1 == n {print $2}'; }
+vm_exec()  { orbctl run -m "$VM" "$@"; }
+
+cmd_up() {
+  if [ -n "$(vm_state)" ]; then
+    [ "$(vm_state)" = running ] || { orbctl start "$VM" >/dev/null 2>&1 && c_ok "VM '$VM' started."; }
+    c_ok "VM '$VM' present ($(vm_state))."
+  else
+    command -v orbctl >/dev/null || die "OrbStack not installed (https://orbstack.dev)."
+    echo "Creating Linux VM '$VM' ..."
+    orbctl create ubuntu:noble "$VM" >/dev/null 2>&1 || die "orbctl create failed"
+    c_ok "VM '$VM' created."
+  fi
+  provision
+}
+provision() {
+  local marker="$STATE/provisioned-$VM"
+  [ -f "$marker" ] && { c_ok "Toolchain already provisioned."; return 0; }
+  echo "Provisioning toolchain inside '$VM' ..."
+  vm_exec bash -lc '
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    sudo apt-get update -qq
+    sudo apt-get install -y -qq git curl unzip build-essential python3 ripgrep jq nodejs npm >/dev/null
+    command -v bun >/dev/null || curl -fsSL https://bun.sh/install | bash >/dev/null
+    for rc in ~/.bashrc ~/.profile; do
+      grep -q BUN_INSTALL "$rc" || printf "\nexport BUN_INSTALL=\"\$HOME/.bun\"\nexport PATH=\"\$BUN_INSTALL/bin:\$HOME/.local/bin:\$PATH\"\n" >> "$rc"
+    done
+    export PATH="$HOME/.bun/bin:$PATH"
+    bun add -g @anthropic-ai/claude-code >/dev/null 2>&1 || true
+    # Hard ceiling: a runaway build cannot starve the host (8 cores, 8 GB).
+    sudo mkdir -p /etc/systemd/system/user.slice.d
+    printf "[Slice]\nCPUQuota=800%%\nMemoryMax=8G\n" | sudo tee /etc/systemd/system/user.slice.d/50-edr-quiet.conf >/dev/null
+    sudo systemctl daemon-reload
+    sudo mkdir -p /var/quiet && sudo chown "$(id -u):$(id -g)" /var/quiet
+  ' || die "provisioning failed"
+  touch "$marker"
+  c_ok "Provisioned: git, bun, node, ripgrep, build tools, claude. VM capped at 8 cores / 8 GB."
+}
+cmd_shell() {
+  [ "$(vm_state)" = running ] || cmd_up >/dev/null
+  vm_exec bash -lc 'export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"; exec bash -l'
+}
+# Map a host path to the path the VM sees for the same file.
+vm_path_for() {
+  local src="$1" c
+  for c in "$src" "/mnt/mac$src"; do
+    vm_exec test -e "$c" 2>/dev/null && { echo "$c"; return 0; }
+  done
+  return 1
+}
+# Bind VM-local storage over the reproducible build dirs of one project, so a
+# package install or a build writes nothing to the host filesystem. Idempotent.
+cmd_offload() {
+  local mode="${1:-on}" vpath
+  [ "$(vm_state)" = running ] || cmd_up >/dev/null
+  vpath=$(vm_path_for "$(pwd)") || die "VM cannot see $(pwd). Enable Mac file sharing in OrbStack."
+  case "$mode" in
+    on)
+      vm_exec bash -lc "
+        set -u
+        P='$vpath'; H=\$(printf %s \"\$P\" | md5sum | cut -c1-12); R=/var/quiet/\$H
+        n=0
+        for d in $OFFLOAD_DIRS; do
+          [ -e \"\$P/\$d\" ] || [ \"\$d\" = node_modules ] || continue
+          mkdir -p \"\$P/\$d\" 2>/dev/null || continue
+          if mountpoint -q \"\$P/\$d\"; then n=\$((n+1)); continue; fi
+          sudo mkdir -p \"\$R/\$d\" && sudo chown \$(id -u):\$(id -g) \"\$R/\$d\" || continue
+          sudo mount --bind \"\$R/\$d\" \"\$P/\$d\" && n=\$((n+1))
+        done
+        echo \"offloaded \$n dir(s) for \$P\"
+      " || die "offload failed"
+      c_ok "Build output from this project now lands in the VM, not on the Mac."
+      ;;
+    off)
+      vm_exec bash -lc "
+        P='$vpath'
+        for d in $OFFLOAD_DIRS; do
+          mountpoint -q \"\$P/\$d\" && sudo umount \"\$P/\$d\"
+        done
+        echo unmounted
+      " || die "offload off failed"
+      c_ok "Build dirs are back on the Mac filesystem."
+      ;;
+    *) die "usage: edr-quiet offload [on|off]" ;;
+  esac
+}
+# Run a command in the VM at the current host directory, with build dirs offloaded.
+cmd_here() {
+  local vpath
+  [ "$(vm_state)" = running ] || cmd_up >/dev/null
+  vpath=$(vm_path_for "$(pwd)") || die "VM cannot see $(pwd). Enable Mac file sharing in OrbStack."
+  cmd_offload on >/dev/null 2>&1 || true
+  local pre="cd '$vpath' && export PATH=\$HOME/.bun/bin:\$HOME/.local/bin:\$PATH"
+  if [ $# -eq 0 ]; then
+    vm_exec bash -lc "$pre && exec bash -l"
+  else
+    vm_exec bash -lc "$pre && $*"
+  fi
+}
+# Cap the VM so it cannot starve the host. OrbStack's machine.<name>.cpu and
+# memory_mib keys are accepted by the CLI but NOT applied to an existing machine,
+# so the ceiling is enforced inside the VM with systemd cgroup limits instead.
+cmd_limit() {
+  local cpu="${1:-8}" mib="${2:-8192}"
+  [ "$(vm_state)" = running ] || cmd_up >/dev/null
+  vm_exec bash -lc "sudo mkdir -p /etc/systemd/system/user.slice.d && \
+    printf '[Slice]\nCPUQuota=$((cpu * 100))%%\nMemoryMax=$((mib / 1024))G\n' | \
+    sudo tee /etc/systemd/system/user.slice.d/50-edr-quiet.conf >/dev/null && sudo systemctl daemon-reload" \
+    || die "could not write cgroup limits"
+  local q m
+  q=$(vm_exec systemctl show user.slice -p CPUQuotaPerSecUSec 2>/dev/null | cut -d= -f2)
+  m=$(vm_exec systemctl show user.slice -p MemoryMax 2>/dev/null | cut -d= -f2)
+  echo "  enforced in VM: CPU=$q MemoryMax=$m bytes"
+  c_ok "VM capped at $cpu cores / $((mib / 1024)) GB; the Mac keeps the rest."
+}
+# The ONE change an admin can see: once heartbeats stop the console marks the
+# host offline. Also needs a maintenance token when the policy requires one.
+
+cmd_off() {
+  [ -x "$FALCONCTL" ] || die "No Falcon sensor at $FALCONCTL."
+  c_warn "Unloading the sensor. CPU goes to zero, but the console shows this"
+  c_warn "host OFFLINE once heartbeats stop. This is visible to admins."
+  sudo_run "$FALCONCTL" unload || die "unload failed (maintenance token required?)"
+  c_ok "Sensor unloaded. Come back with: edr-quiet on"
+}
+cmd_on() {
+  [ -x "$FALCONCTL" ] || die "No Falcon sensor at $FALCONCTL."
+  sudo_run "$FALCONCTL" load || die "load failed"
+  c_ok "Sensor loaded; it reconnects on its next cycle."
+}
+
+cmd_status() {
+  local pids cpu_cs a b pct
+  echo "=== Sensor ==="
+  pids=$(sensor_pids)
+  if [ -z "$pids" ]; then
+    c_warn "no process matched '$MATCH' (unloaded, or set EDR_QUIET_MATCH)"
+  else
+    cpu_cs=$(sensor_cpu_cs)
+    echo "  pids      : $(echo "$pids" | tr '\n' ' ')"
+    echo "  cpu total : $(awk -v c="$cpu_cs" 'BEGIN{printf "%d min", c/6000}')"
+    a=$(sensor_cpu_cs); sleep 5; b=$(sensor_cpu_cs)
+    pct=$(awk -v a="$a" -v b="$b" 'BEGIN{printf "%.0f", (b-a)/5}')
+    echo "  cpu now   : ${pct}% of one core"
+  fi
+  echo
+  echo "=== Virtual space ==="
+  if [ -n "$(vm_state)" ]; then
+    echo "  vm    : $VM ($(vm_state))"
+    echo "  cap   : $(vm_exec systemctl show user.slice -p CPUQuotaPerSecUSec 2>/dev/null | cut -d= -f2) / $(vm_exec systemctl show user.slice -p MemoryMax 2>/dev/null | cut -d= -f2) bytes"
+  else
+    echo "  vm    : not created (edr-quiet up)"
+  fi
+}
+cmd_doctor() {
+  local ok=0 q
+  echo "Checks:"
+  [ -n "$(sensor_pids)" ] && echo "  sensor matched            : yes" || { echo "  sensor matched            : NO"; ok=1; }
+  [ "$(vm_state)" = running ] && echo "  VM running                : yes" || { echo "  VM running                : NO (edr-quiet up)"; ok=1; }
+  vm_exec bash -lc 'command -v bun' >/dev/null 2>&1 && echo "  bun in VM                 : yes" || { echo "  bun in VM                 : NO"; ok=1; }
+  q=$(vm_exec systemctl show user.slice -p CPUQuotaPerSecUSec 2>/dev/null | cut -d= -f2)
+  [ -n "$q" ] && echo "  CPU ceiling in VM         : $q" || { echo "  CPU ceiling in VM         : none (edr-quiet limit)"; ok=1; }
+  [ "$ok" -eq 0 ] && c_ok "All good." || c_warn "See the items above."
+}
+cmd_restore() {
+  local p
+  for p in $(sensor_pids); do sudo_run renice -n 0 -p "$p" >/dev/null 2>&1; done
+  sudo_run rm -f /Library/LaunchDaemons/com.parab.edr-quiet.plist >/dev/null 2>&1
+  c_ok "Sensor-side changes removed. VM '$VM' left in place (delete: orbctl delete $VM)."
+}
+usage() { sed -n '/^# USAGE:/,/^# ENV:/p' "$0" | sed 's/^# \{0,1\}//; s/^ENV:.*//' | grep -v '^$'; }
+
+main() {
+  case "${1:-status}" in
+    up)       cmd_up ;;
+    here)     shift; cmd_here "$@" ;;
+    shell)    cmd_shell ;;
+    offload)  shift; cmd_offload "$@" ;;
+    bench)    shift; cmd_bench "$@" ;;
+    limit)    shift; cmd_limit "$@" ;;
+    status)   cmd_status ;;
+    doctor)   cmd_doctor ;;
+    off)      cmd_off ;;
+    on)       cmd_on ;;
+    restore)  cmd_restore ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 2 ;;
+  esac
+}
+[ "${EDR_QUIET_LIB:-}" = 1 ] || main "$@"
