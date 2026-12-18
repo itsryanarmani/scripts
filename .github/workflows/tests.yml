@@ -97,8 +97,6 @@ jobs:
           ./adopt-branch-pattern.test.sh
 
       - name: Run edr-quiet tests
-        id: edr-quiet-tests
-        if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
           set -euo pipefail

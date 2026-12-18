@@ -14,25 +14,22 @@ rolling it out.
 
 ## Why it costs that much
 
-Sensor cost scales with **events**, not with work done:
+Sensor cost scales with **events**, not with work done: Falcon 8.12 classifies
+every child process an agent spawns (~156,000 in four hours here) and scans every
+file create, write, rename and delete in a build tree.
 
-- **Process events.** Falcon 8.12 classifies every child process an agent spawns.
-  Measured on one laptop: ~156,000 such events in four hours.
-- **File events.** Every create, write, rename and delete in a build tree.
+One burst of 2,000 creates plus 300 spawns cost **6.0 s of sensor CPU** on a
+12-core Apple-silicon laptop on macOS 27, against **1.9 s of wall time** natively
+— and that 1.9 s already includes the sensor's own stalls. CPU and wall seconds
+are different currencies.
 
-One burst — 2,000 file creates plus 300 process spawns — cost the sensor **6.0 s
-of CPU** on a 12-core Apple-silicon laptop running macOS 27, against **1.9 s of
-wall time** for the same burst natively (that 1.9 s already includes the sensor's
-own stalls; inside the VM the same work took 207 ms).
-
-Its **memory is not the problem**: ~416 MB resident across every sensor process on
-a 36 GB machine. Treat that as a lower bound, not a full accounting.
+Its **memory is not the problem**: ~416 MB resident on a 36 GB machine, a lower
+bound rather than a full accounting.
 
 ## What this does
 
 Agent processes run in a capped Linux VM; VM-local storage is bind-mounted over
-the reproducible build directories; `user.slice` gets `CPUQuota`/`MemoryMax` so a
-runaway build is contained instead of driving the host into swap.
+the reproducible build directories; `user.slice` carries `CPUQuota`/`MemoryMax`.
 
 ## Measured ratios — read the metric, not the adjective
 

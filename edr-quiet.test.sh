@@ -12,7 +12,6 @@ fail() { echo "FAIL - $1"; echo "  $2"; FAIL=$((FAIL+1)); }
 T="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/eq-test.XXXXXX")" && pwd -P)"
 trap 'rm -rf "$T"' EXIT
 S="$T/bin"; mkdir -p "$S"
-
 # orbctl stub: one running machine that sees anything under /tmp.
 cat >"$S/orbctl" <<'STUB'
 #!/usr/bin/env bash
@@ -63,7 +62,6 @@ cpu_case "216:54.92" 1301492
 cpu_case "1:02:03.50" 372350
 
 path_case /tmp /tmp
-
 # 3. A burst must never run in an undefined TARGET (substituted by the caller).
 if burst_script | head -2 | grep -q 'TARGET/eq.XXXXXX'; then
   pass "burst_script keeps the TARGET placeholder"
