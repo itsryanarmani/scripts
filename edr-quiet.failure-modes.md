@@ -13,8 +13,8 @@ Each row names the failure, how it presents, and whether `edr-quiet.test.sh` cov
 | 7 | `rm -rf node_modules` or `git clean -fdx` on a mount point | `EBUSY`; use `edr-quiet offload off` first | no |
 | 8 | `taskpolicy -b` / heavy `renice` on the sensor | File operations stall machine-wide: a 1.9 s burst took 310 s | no — a deliberate non-feature |
 | 9 | Visibility drop reported as concealment | The sensor sees fewer processes. Get security sign-off before rollout | no — process, not code |
-| 10 | `off` on a policy that requires a maintenance token | `unload failed`; the sensor stays loaded, so the host never goes dark by accident | yes (missing binary) |
-| 11 | `off` succeeding | Console marks the host offline once heartbeats stop. The only admin-visible mode | no — by design |
+| 10 | Offload mounts nothing (dirs absent, or all skipped) | `offload failed: nothing was mounted`; the build would have written to the Mac | no |
+| 11 | Someone unloads the sensor by hand | Console marks the host offline once heartbeats stop. Nothing in this tool does it | no — by hand |
 | 12 | Host path the VM cannot see (file sharing off) | `edr-quiet here` refuses instead of guessing a path | yes (`vm_path_for`) |
 | 13 | Burst placeholder not substituted | The burst would write to `/eq.XXXXXX` at the filesystem root | yes |
 | 14 | Measuring only the first sensor process | A multi-process sensor looks idle when it is not | yes (sums all pids) |

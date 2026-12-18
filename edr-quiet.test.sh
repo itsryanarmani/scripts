@@ -20,6 +20,7 @@ case "$1" in
   run)  shift; while [ "$1" = "-m" ]; do shift 2; done
         case "$1" in
           test) shift; [ -e "$2" ] || case "$2" in /mnt/mac*) [ -e "${2#/mnt/mac}" ] || exit 1;; esac; exit 0 ;;
+          bash) [ -n "${EQ_OFFLOAD_FAIL:-}" ] && exit 1; echo "stub-run $*" ;;
           *) echo "stub-run $*" ;;
         esac ;;
   *) exit 0 ;;
@@ -102,6 +103,11 @@ esac
 # 7. Unknown commands exit 2 and print usage.
 EDR_QUIET_LIB= ./edr-quiet bogus >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 2 ] && pass "unknown command exits 2" || fail "unknown command exits 2" "rc=$rc"
+
+# 7. `here` must refuse rather than run a build it cannot make VM-local.
+( export EQ_OFFLOAD_FAIL=1; cmd_here echo hi >/dev/null 2>&1 ) && rc=0 || rc=$?
+[ "$rc" -ne 0 ] && pass "here fails hard when offload mounts nothing" \
+                || fail "here fails hard when offload mounts nothing" "rc=$rc"
 
 echo
 echo "$PASS passed, $FAIL failed"

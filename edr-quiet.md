@@ -49,13 +49,13 @@ It is a large reduction, not zero. Lockfiles, post-install scripts writing outsi
 the build dirs, git operations and source reads on the shared mount still generate
 host events.
 
-## Nothing an admin can see, and nothing that hides the sensor
+## What this does not touch
 
 The sensor is never uninstalled, unloaded, reconfigured or reprioritised — no root
 daemon, no driver, no injected library. Only the number of events it observes
 changes. The tool ships no unload command: stopping the sensor is the one visible
 mode, and it belongs to whoever accepts the console going offline.
 
-The twelve traps — git-tracked dirs, mounts lost on VM restart, EBUSY on
+The traps — git-tracked dirs, mounts lost on VM restart, EBUSY on
 `rm -rf`, host tools reading an offloaded dir, and the rest — are in
 [edr-quiet.failure-modes.md](edr-quiet.failure-modes.md).

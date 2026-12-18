@@ -158,17 +158,21 @@ vm_path_for() {
 # tracked by git is skipped, not mounted: `git status` inside the VM would lie.
 cmd_offload() {
   local mode="${1:-on}" vpath out dirs="$OFFLOAD_DIRS"
+  if [ "$mode" = off ] && [ "$(vm_state)" != running ]; then
+    c_warn "VM '$VM' is not running; no offloads to remove."; return 0
+  fi
   [ "$(vm_state)" = running ] || cmd_up >/dev/null
   vpath=$(vm_path_for "$(pwd)") || die "VM cannot see $(pwd). Enable Mac file sharing in OrbStack."
   case "$mode" in
     on)
+      local kept=""
       if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        for d in $dirs; do [ -e "$d" ] || continue
+        for d in $dirs; do
           if git ls-files --error-unmatch "$d" >/dev/null 2>&1; then
             c_warn "skip $d: tracked by git (a mount over it would make git status lie)"
-            dirs=${dirs//$d/}
-          fi
+          else kept="$kept $d"; fi
         done
+        dirs="$kept"
       fi
       out=$(vm_exec bash -lc "
         set -u
@@ -182,19 +186,20 @@ cmd_offload() {
           sudo mount --bind \"\$R/\$d\" \"\$P/\$d\" && n=\$((n+1))
         done
         echo \"offloaded \$n dir(s) for \$P\"
-      ") || die "offload failed"
+        [ \"\$n\" -gt 0 ]
+      ") || { echo "  $out"; die "offload failed: nothing was mounted, so this build would write to the Mac"; }
       echo "  $out"
       c_ok "Build output from this project now lands in the VM, not on the Mac."
       echo "  Only dirs that already exist are mounted; a first .next or .turbo run still writes here."
       ;;
     off)
       vm_exec bash -lc "
-        P='$vpath'
+        P='$vpath'; rc=0
         for d in $dirs; do
-          mountpoint -q \"\$P/\$d\" && sudo umount \"\$P/\$d\"
+          mountpoint -q \"\$P/\$d\" && { sudo umount \"\$P/\$d\" || rc=1; }
         done
-        echo unmounted
-      " >/dev/null || die "offload off failed"
+        exit \$rc
+      " >/dev/null || die "could not unmount (EBUSY: a build may still be running)"
       c_ok "Build dirs are back on the Mac filesystem."
       ;;
     *) die "usage: edr-quiet offload [on|off]" ;;
@@ -221,6 +226,7 @@ cmd_here() {
 # existing machine (2.2.5), so the ceiling is enforced inside the VM instead.
 cmd_limit() {
   local cpu="${1:-8}" mib="${2:-8192}" q m
+  [ "$mib" -ge 1024 ] 2>/dev/null || die "usage: edr-quiet limit <cpu> <mib>=1024 or more"
   [ "$(vm_state)" = running ] || cmd_up >/dev/null
   vm_exec bash -lc "sudo mkdir -p /etc/systemd/system/user.slice.d && \
     printf '[Slice]\nCPUQuota=$((cpu * 100))%%\nMemoryMax=$((mib / 1024))G\n' | \
