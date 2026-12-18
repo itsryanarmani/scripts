@@ -29,7 +29,7 @@ MATCH="${EDR_QUIET_MATCH:-com.crowdstrike.falcon.Agent.systemextension|SentinelA
 FALCONCTL="/Applications/Falcon.app/Contents/Resources/falconctl"
 # Directories whose contents are machine-generated and reproducible: they belong
 # in the VM, never on the Mac filesystem.
-OFFLOAD_DIRS="node_modules .next dist build target .turbo .cache vendor .venv __pycache__ .parcel-cache .svelte-kit .nuxt .output coverage"
+OFFLOAD_DIRS="node_modules .next .turbo .cache target .venv __pycache__ .parcel-cache .svelte-kit .nuxt .output coverage"
 
 mkdir -p "$STATE" 2>/dev/null || true
 
@@ -164,6 +164,11 @@ cmd_offload() {
   vpath=$(vm_path_for "$(pwd)") || die "VM cannot see $(pwd). Enable Mac file sharing in OrbStack."
   case "$mode" in
     on)
+      # A git-tracked dir with a mount over it makes `git status` inside the VM
+      # lie, and a commit made there can delete the tracked files.
+      if [ -d .git ]; then for d in $OFFLOAD_DIRS; do [ -d "$d" ] || continue
+        git ls-files --error-unmatch "$d" >/dev/null 2>&1 && c_warn "$d is git-tracked: git inside the VM will see it as changed"
+      done; fi
       vm_exec bash -lc "
         set -u
         P='$vpath'; H=\$(printf %s \"\$P\" | md5sum | cut -c1-12); R=/var/quiet/\$H

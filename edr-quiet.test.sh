@@ -13,7 +13,7 @@ T="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/eq-test.XXXXXX")" && pwd -P)"
 trap 'rm -rf "$T"' EXIT
 S="$T/bin"; mkdir -p "$S"
 
-# orbctl stub: one running machine, and it "can see" anything under /tmp.
+# orbctl stub: one running machine that sees anything under /tmp.
 cat >"$S/orbctl" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
@@ -40,7 +40,7 @@ echo "0:10.00"
 STUB
 chmod +x "$S/pgrep" "$S/ps"
 
-# 1. cputime parsing: MM:SS.cc and HH:MM:SS.cc must both convert to centiseconds.
+# 1. cputime parsing: MM:SS.cc and HH:MM:SS.cc -> centiseconds.
 cpu_case() {
   local input="$1" want="$2" got
   got=$(printf '%s\n' "$input" | _cpu_cs)
@@ -48,7 +48,7 @@ cpu_case() {
                        || fail "cputime '$input'" "want $want, got $got"
 }
 
-# 2. Path mapping: a host path the VM cannot see must fail, not guess.
+# 2. Path mapping must resolve, never guess.
 path_case() {
   local got
   got=$(vm_path_for "${1:-/tmp}" 2>/dev/null)
@@ -64,15 +64,14 @@ cpu_case "1:02:03.50" 372350
 
 path_case /tmp /tmp
 
-# 3. A burst must not run in an undefined TARGET: the placeholder is substituted
-#    by the caller. A missing substitution would write to "/eq.XXXXXX".
+# 3. A burst must never run in an undefined TARGET (substituted by the caller).
 if burst_script | head -2 | grep -q 'TARGET/eq.XXXXXX'; then
   pass "burst_script keeps the TARGET placeholder"
 else
   fail "burst_script keeps the TARGET placeholder" "placeholder missing"
 fi
 
-# 4. The offload list must cover the reproducible build dirs and never source.
+# 4. The offload list covers build dirs and never source.
 case " $OFFLOAD_DIRS " in
   *" node_modules "*) pass "offload list includes node_modules" ;;
   *) fail "offload list includes node_modules" "$OFFLOAD_DIRS" ;;
@@ -82,13 +81,13 @@ case " $OFFLOAD_DIRS " in
   *) pass "offload list excludes src" ;;
 esac
 
-# 5. Sensor CPU is summed across every matching process, not just the first.
+# 5. Sensor CPU is summed across all matching processes.
 export MATCH="stub"
 total=$(sensor_cpu_cs)
 [ "$total" = "1000" ] && pass "sensor_cpu_cs sums processes (1000 cs)" \
                       || fail "sensor_cpu_cs" "want 1000, got $total"
 
-# 6. `off` with no sensor installed must fail loudly instead of claiming success.
+# 6. `off` with no sensor fails loudly.
 FALCONCTL="/nonexistent/falconctl"
 out=$(cmd_off 2>&1); rc=$?
 [ "$rc" -ne 0 ] && pass "off fails when no sensor is installed" \
@@ -97,6 +96,14 @@ out=$(cmd_off 2>&1); rc=$?
 # 7. Unknown commands exit 2 and print usage.
 EDR_QUIET_LIB= ./edr-quiet bogus >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 2 ] && pass "unknown command exits 2" || fail "unknown command exits 2" "rc=$rc"
+
+# 8. A git-tracked build dir must warn: a mount over it makes git status lie.
+R="$T/repo"; mkdir -p "$R/node_modules"; echo x >"$R/node_modules/pkg.js"; ( cd "$R" && git init -q . \
+  && git add -A >/dev/null 2>&1 && git -c user.email=t@t -c user.name=t commit -qm init >/dev/null 2>&1 )
+out=$( cd "$R" && cmd_offload on 2>&1 )
+echo "$out" | grep -q 'git-tracked' \
+  && pass "offload warns on a git-tracked dir" \
+  || fail "offload warns on a git-tracked dir" "no warning in: $out"
 
 echo
 echo "$PASS passed, $FAIL failed"
