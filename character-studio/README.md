@@ -212,7 +212,7 @@ node character-studio/bin/character-studio.mjs gallery pooria --only-failed
 
 Renders the character model sheet. The panel list comes from `sheet-board.md`,
 not from `shots.json`. The sheet uses every reference photograph, a 16:9 frame,
-and `google/nano-banana-pro/edit-ultra` at 4k. Override those with `--model` and
+and `google/nano-banana-pro/edit` at 4k. Override those with `--model` and
 `--resolution`.
 
 ```sh
