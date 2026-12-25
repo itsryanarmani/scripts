@@ -94,6 +94,9 @@ def main():
         die('config.json needs {"items": [{"title": ...}]}: %s' % e)
     if not re.fullmatch(r'\d+(,\d+)*', a.layout) or any(int(x) < 1 for x in a.layout.split(',')):
         die('--layout is a comma list of numbers from 1')
+    for i, x in enumerate(items):
+        if 'title' in x and not isinstance(x['title'], str):
+            die('config.json item %d: title must be text' % (i + 1))
     if a.pose and not re.fullmatch(r'[A-Za-z0-9_-]+', a.pose):
         die('--pose is a tag such as sad or pointing')
     pick = list(range(len(items))) if a.item == 'all' else [int(a.item) - 1] if a.item.isdigit() else None
@@ -105,7 +108,7 @@ def main():
     base_url = 'http://127.0.0.1:%d/index.html' % srv.server_address[1]
     bad = 0
     for i in pick:
-        slug = re.sub(r'[^a-z0-9]+', '-', items[i].get('title', 'item').lower()).strip('-') or 'item'
+        slug = re.sub(r'[^a-z0-9]+', '-', items[i].get('title', 'item').lower()).strip('-')[:60].strip('-') or 'item'
         for l in a.layout.split(','):
             base = '%02d-%s-L%s%s' % (i + 1, slug, l, '-' + a.pose if a.pose else '')
             png = os.path.join(a.out, base + '.png')

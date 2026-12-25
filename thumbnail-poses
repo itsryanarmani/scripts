@@ -70,21 +70,32 @@ def upload(refs):
 
 def prompt(tag, a):
     bg, pose = POSES[tag]
+    # Substitute by name, not str.format, so a '{' or '}' in --who stays literal text.
     who = dict(who=a.who, He=a.he.capitalize(), he=a.he, his=a.his, him=a.him)
-    return (BASE + bg + '. Pose: ' + pose + '.').format(**who)
+    text = BASE + bg + '. Pose: ' + pose + '.'
+    for k, v in who.items():
+        text = text.replace('{' + k + '}', v)
+    return text
 
 
 def make(tag, urls, args, tmp):
     f = os.path.join(tmp, tag + '.json')
     json.dump({'prompt': prompt(tag, args), 'images': urls, 'aspect_ratio': '16:9'}, open(f, 'w'))
     out = os.path.join(args.out, tag + '.png')
-    if os.path.exists(out):
-        os.remove(out)  # --force: a failed run must not leave the old pose looking ok
+    # --force: write beside the old pose and replace it only on success, so a
+    # failed redo keeps the good pose. The temp name ends in .png for the CLI.
+    tmp_out = os.path.join(args.out, '.%s.redo.png' % tag) if os.path.exists(out) else out
     for _ in range(2):  # one retry, only when no file was written
-        subprocess.run(['wavespeed', 'run', args.model, '--input-file', f, '--download', out],
+        if tmp_out != out and os.path.exists(tmp_out):
+            os.remove(tmp_out)
+        subprocess.run(['wavespeed', 'run', args.model, '--input-file', f, '--download', tmp_out],
                        capture_output=True, text=True)
-        if os.path.isfile(out) and os.path.getsize(out) > 0:
+        if os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 0:
+            if tmp_out != out:
+                os.replace(tmp_out, out)
             return tag, True
+    if tmp_out != out and os.path.exists(tmp_out):
+        os.remove(tmp_out)
     return tag, False
 
 
@@ -104,6 +115,7 @@ def main():
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
     tags = list(POSES) if a.tags == 'all' else [t.strip() for t in a.tags.split(',') if t.strip()]
+    tags = list(dict.fromkeys(tags))  # sad,sad would run twice and two threads would write one file
     bad = [t for t in tags if t not in POSES]
     if bad:
         die('unknown tag(s): %s. Known: %s' % (', '.join(bad), ', '.join(POSES)))
