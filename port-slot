@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Give one command its own port block, so parallel e2e runs do not collide.
+
+    port-slot run -- bun run test:e2e
+    port-slot env          # print the block that `run` would take
+
+A slot is a locked file in $PORT_SLOT_DIR (default ~/.cache/port-slot). The
+kernel drops the lock when the owner process ends, so no stale slot stays.
+When all slots are busy, `run` waits.
+
+The names are the ones the directory repo's Playwright harness already reads.
+Ports derived from E2E_PORT (up to +2500, and one nested run at +5000) stay
+inside the block.
+"""
+import fcntl, os, signal, socket, subprocess, sys, time
+
+ROOT = os.environ.get("PORT_SLOT_DIR") or os.path.expanduser("~/.cache/port-slot")
+STARTS = (10000, 20000, 30000, 40000)  # all below the macOS ephemeral range
+NAMES = ("E2E_PORT", "E2E_PORT_SPARE", "E2E_PRODUCTION_PORT", "E2E_EDGE_PORT", "E2E_CAP_PORT",
+         "E2E_SHARD_PORT", "E2E_SITEMAP_KV_PORT", "E2E_REGIONAL_PORT", "E2E_INBOUND_MAIL_PORT",
+         "E2E_SUPPORT_MAIL_PORT", "E2E_SSRF_PORT", "FAKE_DOH_PORT", "E2E_SUBMIT_FIXTURE_PORT",
+         "E2E_FORM_FIXTURE_PORT", "E2E_FAKE_D1_PORT")
+
+def block(start):
+    return {n: str(start + i) for i, n in enumerate(NAMES) if n != "E2E_PORT_SPARE"}
+
+def free(port):
+    for host in ("127.0.0.1", "0.0.0.0"):
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind((host, port))
+            except OSError:
+                return False
+    return True
+
+def take():
+    """Lock a free slot. The kernel drops the lock when the owner process ends."""
+    os.makedirs(ROOT, exist_ok=True)
+    for start in STARTS:
+        lock = open(os.path.join(ROOT, "%d.lock" % start), "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            continue
+        if all(free(int(p)) for p in block(start).values()):
+            return start, lock
+        lock.close()  # a program outside port-slot holds a port
+    return None
+
+def main(argv):
+    if argv[:1] == ["env"]:
+        got = take()
+        if not got:
+            sys.exit("port-slot: all slots are busy")
+        for k, v in block(got[0]).items():
+            print("export %s=%s" % (k, v))
+        return 0
+    if argv[:2] != ["run", "--"] or len(argv) < 3:
+        sys.exit("usage: port-slot env | port-slot run -- <command> [args...]")
+    deadline = time.time() + float(os.environ.get("PORT_SLOT_WAIT", "540"))
+    told = False
+    while not (got := take()):
+        if time.time() > deadline:
+            sys.exit("port-slot: no free slot, gave up")
+        if not told:
+            print("port-slot: all slots busy, waiting", file=sys.stderr)
+            told = True
+        time.sleep(1)
+    start, _lock = got  # held until this process ends
+    child = subprocess.Popen(argv[2:], env={**os.environ, **block(start)})
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda s, _: child.send_signal(s))
+    code = child.wait()
+    return code if code >= 0 else 128 - code
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
