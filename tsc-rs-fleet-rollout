@@ -2,6 +2,8 @@
 # Roll out tsc-rs 0.8. Requires authenticated gh, git, bun, and python3.
 # Merge mode also requires the fleet premerge command on PATH.
 set -euo pipefail
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+ORIG_ARGS=("$@")
 OWNER=itsryanarmani
 VERSION=0.8.0
 DRY_RUN=0
@@ -240,14 +242,20 @@ EOF
   if (( MERGE )); then merge_pr "$repo" "${existing##*/}"; fi
 )
 
+if [[ -n "${TSC_RS_PROCESS_REPO:-}" ]]; then
+  process_repo "$TSC_RS_PROCESS_REPO"
+  exit $?
+fi
+
 failed=0
 while IFS= read -r repo; do
   [[ -n "$repo" ]] || continue
   [[ "$repo" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || { failed=1; continue; }
   # Separate Bash preserves errexit inside the function despite the conditional.
   export OWNER VERSION ROOT DRY_RUN MERGE
-  export -f process_repo merge_pr
-  if bash -euo pipefail -c 'process_repo "$1"' bash "$repo"; then
+  # Re-run this file instead of export -f: Bash 5.2 writes an exported
+  # function's heredoc after the `then`, so the child fails to parse it.
+  if TSC_RS_PROCESS_REPO="$repo" bash -euo pipefail "$SELF" "${ORIG_ARGS[@]}"; then
     echo "Complete: $OWNER/$repo"
   else
     echo "Failed: $OWNER/$repo" >&2
