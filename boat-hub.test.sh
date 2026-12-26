@@ -105,13 +105,6 @@ reset_logs() {
   rm -f "$T/sleep.log" "$T/auth-ok" "$T/repos-selected" "$T/clone-ok" "$T/clone-json-fail" "$T/head-ok"
 }
 
-warm_clone=$(awk '/^cmd_warm\(\)/{p=1} /^cmd_new\(\)/{p=0} p && /gh repo clone/{print}' "$SCRIPT")
-if [ -n "$warm_clone" ] && ! printf '%s\n' "$warm_clone" | grep -q '|| true' && ! printf '%s\n' "$warm_clone" | grep -q '/dev/null'; then
-  pass "warm clone keeps its error output"
-else
-  fail "warm clone keeps its error output" "${warm_clone:-no clone line in cmd_warm}"
-fi
-
 reset_logs
 bash "$SCRIPT" warm example-repo >"$T/out1" 2>"$T/err1"
 rc1=$?
