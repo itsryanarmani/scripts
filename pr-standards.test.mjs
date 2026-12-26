@@ -3043,6 +3043,15 @@ test('a pull request cannot grow the number of unit tests', () => {
     ['a big Rust source file with no readable diff', [file('src/lib.rs', undefined, { status: 'added', additions: 4000 })], '', 0],
     ['a new block and a hook around old cases', [file('src/a.test.ts', '+test.describe("x", () => {\n+test.beforeEach(() => {});\n+test.describe.serial("y", () => {')], '', 0],
     ['a Go helper with a lower-case name', [file('a_test.go', '+func testFixture(t *testing.T) {')], '', 0],
+    ['a unit test in a browser source folder', [file('src/browser/tabs.test.ts', cases(1)), file('packages/browser-core/a.test.ts', cases(1))], '', 1],
+    ['a browser test in a test folder', [file('tests/browser/a.spec.ts', cases(1))], '', 0],
+    ['a snapshot with no readable diff', [file('src/__tests__/__snapshots__/B.test.tsx.snap', undefined, { additions: 900 })], '', 0],
+    ['a deleted snapshot next to a new case', [file('src/__tests__/__snapshots__/B.test.tsx.snap', undefined, { additions: 0, deletions: 4000 }), file('src/a.test.ts', cases(1))], '', 1],
+    ['a big Rust test file with no readable diff', [file('tests/api.rs', undefined, { additions: 4000 })], '', 1],
+    ['a Django test module', [file('billing/tests.py', '+    def test_refund_twice(self):')], '', 1],
+    ['a Cypress test in the old folder', [file('cypress/integration/refund.spec.ts', cases(1))], '', 0],
+    ['a focused case', [file('src/a.test.ts', "+  fit('x', () => {});")], '', 1],
+    ['the Go package hook', [file('a_test.go', '+func TestMain(m *testing.M) {')], '', 0],
     ['a renamed test file with no changed line', [file('src/a.test.ts', undefined, { status: 'renamed', additions: 0 })], '', 0],
   ];
   for (const [name, files, body, failures] of rows) {
