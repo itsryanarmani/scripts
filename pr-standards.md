@@ -310,7 +310,8 @@ every change, even with a written rule against it. Those tests restate the code:
 they pass on the day they are written and fail only when somebody changes the
 code on purpose. The check counts test cases over the whole diff, so you can
 move, rewrite or replace a test for free. End-to-end and browser tests do not
-count. Rename a unit test to `e2e` only if it starts the real product.
+count. Rename a unit test to `e2e` only if it starts the real product. When GitHub
+sends no diff for a very large file, the check estimates one case per 15 lines.
 
 One exception: a test that reproduces a bug that really happened. Name the bug
 in the body, one line per file. Three such cases fit in one pull request.

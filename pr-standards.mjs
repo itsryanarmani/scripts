@@ -1443,9 +1443,11 @@ export function checkSize(summary, config) {
 // wants, so they are never counted.
 const UNIT_TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\/|_test\.(?:go|py)$|(?:^|\/)test_[^/]+\.py$|Tests?\.swift$|\.rs$/;
 const E2E_TEST_FILE_RE = /(?:^|[/._-])(?:e2e|playwright|browser|UITests?)(?=[/._-])|UITests?\.swift$/;
-const UNIT_TEST_CASE_RE = /^\s*(?:(?:test|it)(?:\.\w+)*\s*[(`]|Deno\.test\s*\(|func Test\w+\(|(?:async\s+)?def test_\w+|func test\w+\(|@Test\b|#\[(?:\w+::)?test\b)/;
+const UNIT_TEST_CASE_RE = /^\s*(?:(?:test|it)(?!\.(?:describe|before|after|use|step|configure|extend|setTimeout))(?:\.\w+)*\s*[(`]|Deno\.test\s*\(|func Test\w+\(|(?:async\s+)?def test_\w+|func test\w+\(\)|@Test\b|#\[(?:\w+::)?test\b)/;
 const UNIT_TEST_REASON_RE = /^\s*(?:[-*]\s+)?Unit-test:\s*`?([^\s`]+)`?\s+[-\u2013\u2014]+\s+(?=.*(?:#\d+|https:\/\/))\S.{19,}$/gm;
 const MAX_EXPLAINED_UNIT_TESTS = 3;
+// GitHub sends no diff for a very large file. Then the changed lines give an estimate.
+const LINES_PER_UNIT_TEST = 15;
 
 export function checkUnitTests(files, body, config = DEFAULT_CONFIG) {
   const explained = new Set(
@@ -1464,8 +1466,9 @@ export function checkUnitTests(files, body, config = DEFAULT_CONFIG) {
         if (line.startsWith('+')) delta += 1;
         else if (line.startsWith('-')) delta -= 1;
       }
-    } else if (file.status === 'added' && !name.endsWith('.rs')) {
-      delta = 1; // GitHub sent no diff. A new test file holds at least one case.
+    } else if (!name.endsWith('.rs')) {
+      const lines = (file.additions || 0) - (file.deletions || 0);
+      delta = Math.sign(lines) * Math.ceil(Math.abs(lines) / LINES_PER_UNIT_TEST);
     }
     net += delta;
     if (delta > 0) {

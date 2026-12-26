@@ -3037,7 +3037,12 @@ test('a pull request cannot grow the number of unit tests', () => {
     ['a reason inside a code block', [file('src/a.test.ts', cases(1))], `\`\`\`\n${why('src/a.test.ts')}\n\`\`\``, 1],
     ['more cases than a reason can clear', [file('src/a.test.ts', cases(4))], why('src/a.test.ts'), 1],
     ['a new test file with no readable diff', [file('src/a.test.ts', undefined, { status: 'added' })], '', 1],
-    ['a deleted test file with no readable diff', [file('src/a.test.ts', undefined, { status: 'removed' })], '', 0],
+    ['a deleted test file with no readable diff', [file('src/a.test.ts', undefined, { status: 'removed', additions: 0, deletions: 30 })], '', 0],
+    ['a grown test file with no readable diff', [file('src/a.test.ts', undefined, { status: 'modified', additions: 900 })], '', 1],
+    ['a small case next to a big deleted file with no readable diff', [file('src/old.test.ts', undefined, { status: 'removed', additions: 0, deletions: 4000 }), file('src/a.test.ts', cases(1))], '', 0],
+    ['a big Rust source file with no readable diff', [file('src/lib.rs', undefined, { status: 'added', additions: 4000 })], '', 0],
+    ['a new block and a hook around old cases', [file('src/a.test.ts', '+test.describe("x", () => {\n+test.beforeEach(() => {});\n+test.describe.serial("y", () => {')], '', 0],
+    ['a Go helper with a lower-case name', [file('a_test.go', '+func testFixture(t *testing.T) {')], '', 0],
     ['a renamed test file with no changed line', [file('src/a.test.ts', undefined, { status: 'renamed', additions: 0 })], '', 0],
   ];
   for (const [name, files, body, failures] of rows) {
