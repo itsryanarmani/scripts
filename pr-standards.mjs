@@ -1443,9 +1443,9 @@ export function checkSize(summary, config) {
 // wants, so they are never counted.
 const UNIT_TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\/.*\.[cm]?[jt]sx?$|_test\.(?:go|py)$|(?:^|\/)(?:test_[^/]+|tests)\.py$|Tests?\.swift$|\.rs$/;
 // A Rust source file can hold its tests, so only a file of tests gets the estimate below.
-const RUST_TEST_FILE_RE = /(?:^|\/)tests\/|_tests?\.rs$/;
+const RUST_TEST_FILE_RE = /(?:^|\/)tests\/|(?:^|[/_])tests?\.rs$/;
 const E2E_TEST_FILE_RE = /(?:^|[/._-])(?:e2e|playwright|cypress|UITests?)(?=[/._-])|\.browser\.(?:test|spec)\.|(?:^|\/)tests?\/browser\/|UITests?\.swift$/;
-const UNIT_TEST_CASE_RE = /^\s*(?:(?:test|f?it)(?!\.(?:describe|before|after|use|step|configure|extend|setTimeout))(?:\.\w+)*\s*[(`]|Deno\.test\s*\(|func Test(?!Main\()\w+\(|(?:async\s+)?def test_\w+|func test\w+\(\)|@Test\b|#\[(?:\w+::)?test\b)/;
+const UNIT_TEST_CASE_RE = /^\s*(?:(?:test|f?it)(?!\.(?:describe|before|after|use|step|configure|extend|setTimeout))(?:\.\w+)*\s*[(`]|Deno\.test\s*\(|func Test(?!Main\()\w+\(|(?:async\s+)?def test_\w+|func test\w+\(\)|@Test\b|#\[(?:\w+::)?(?:test|test_case|rstest)\b)/;
 const UNIT_TEST_REASON_RE = /^\s*(?:[-*]\s+)?Unit-test:\s*`?([^\s`]+)`?\s+[-\u2013\u2014]+\s+(?=.*(?:#\d+|https:\/\/))\S.{19,}$/gm;
 const MAX_EXPLAINED_UNIT_TESTS = 3;
 // GitHub sends no diff for a very large file. Then the changed lines give an estimate.
