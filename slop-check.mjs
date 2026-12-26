@@ -1,6 +1,6 @@
 // slop-check: name the needless code that a branch adds, before the pull request opens.
 //
-// It reads the commits on HEAD, not the working tree, and it judges added lines
+// It reads the commits on a branch, not the working tree, and it judges added lines
 // only. Old code never fails a new change. The known ways it can go wrong are
 // listed in slop-check.md, and slop-check.test.sh has one case for each.
 import { execFileSync } from 'node:child_process';
@@ -32,9 +32,9 @@ function git(repo, args, input) {
 }
 
 // Added line numbers per file, at HEAD. Renames keep their history, so moved code is not new.
-function addedLines(repo, base) {
+function addedLines(repo, base, head) {
   const out = git(repo, ['-c', 'core.quotePath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--text', '--no-relative',
-    '--inter-hunk-context=0', '--src-prefix=a/', '--dst-prefix=b/', '-M40%', base, 'HEAD', '--', ...CODE_PATHS]);
+    '--inter-hunk-context=0', '--src-prefix=a/', '--dst-prefix=b/', '-M40%', base, head, '--', ...CODE_PATHS]);
   const files = new Map();
   let file = null;
   let isNew = false;
@@ -54,10 +54,10 @@ function addedLines(repo, base) {
 }
 
 // Read many files at HEAD with one process.
-function readAll(repo, names) {
+function readAll(repo, names, head) {
   const out = new Map();
   if (!names.length) return out;
-  const buf = execFileSync('git', ['-C', repo, 'cat-file', '--batch'], { input: names.map((n) => `HEAD:${n}`).join('\n') + '\n', maxBuffer: 1 << 30 });
+  const buf = execFileSync('git', ['-C', repo, 'cat-file', '--batch'], { input: names.map((n) => `${head}:${n}`).join('\n') + '\n', maxBuffer: 1 << 30 });
   let at = 0;
   for (const name of names) {
     const end = buf.indexOf(10, at);
@@ -141,11 +141,11 @@ function usersOf(texts, names, word) {
 }
 
 // A package that outsiders install can export a name with no user in this repo.
-function published(repo, file, cache) {
+function published(repo, file, cache, head) {
   for (let d = path.posix.dirname(file); ; d = path.posix.dirname(d)) {
     if (!cache.has(d)) {
       let v = null;
-      try { v = JSON.parse(git(repo, ['show', `HEAD:${d === '.' ? '' : d + '/'}package.json`])).private !== true; } catch { /* no package here */ }
+      try { v = JSON.parse(git(repo, ['show', `${head}:${d === '.' ? '' : d + '/'}package.json`])).private !== true; } catch { /* no package here */ }
       cache.set(d, v);
     }
     if (cache.get(d) !== null) return cache.get(d);
@@ -153,7 +153,7 @@ function published(repo, file, cache) {
   }
 }
 
-function unusedExports(repo, texts, added, all) {
+function unusedExports(repo, texts, added, all, head) {
   const names = [];
   const cache = new Map();
   for (const [file, info] of added) {
@@ -165,7 +165,7 @@ function unusedExports(repo, texts, added, all) {
       const m = /^export (?:async )?(?:function\*?|const|let|class) ([A-Za-z_$][\w$]*)/.exec(l);
       if (!m || BY_NAME.has(m[1])) return;
       const inside = text.split(new RegExp(`(?<![\\w$])${m[1].replace(/\$/g, '\\$')}(?![\\w$])`)).length - 1;
-      if (inside > 1 || published(repo, file, cache)) return;
+      if (inside > 1 || published(repo, file, cache, head)) return;
       names.push({ file, line: i + 1, name: m[1] });
     });
   }
@@ -223,7 +223,7 @@ function weakTests(texts, added) {
     for (const m of text.matchAll(/import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*['"][^'"]*(?:helper|fixture|assert|support|util|harness|testing|e2e|lib)[^'"]*['"]/gi)) helpers.push(...m[1].split(',').map((n) => n.trim().split(/\s+as\s+/).pop()));
     const calls = (body) => helpers.some((h) => h && new RegExp(`(?<![\\w$.])${h.replace(/\$/g, '\\$')}\\s*\\(`).test(body));
     // Blank out comments and strings, but keep every offset, so only code can match.
-    const code = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, (t) => t.replace(/[^\n]/g, t[0] === '/' ? '/' : '"'));
+    const code = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|\$\{[^{}`]*\}|[^`\\])*`/g, (t) => t.replace(/[^\n]/g, t[0] === '/' ? '/' : '"'));
     if (!TEST.test(file)) for (const m of code.matchAll(/\bcatch\s*(?:\([^()]*\))?\s*\{\s*\}|\.catch\(\s*(?:async\s*)?(?:\([^()]*\)|\w+|function\s*\([^()]*\))\s*(?:=>)?\s*\{\s*\}\s*\)/g)) {
       const line = text.slice(0, m.index).split('\n').length;
       if (!info.lines.has(line)) continue;
@@ -244,12 +244,12 @@ function weakTests(texts, added) {
   return out;
 }
 
-export function check({ repo, base = 'origin/main', body = '' }) {
+export function check({ repo, base = 'origin/main', head = 'HEAD', body = '' }) {
   repo = git(repo, ['rev-parse', '--show-toplevel']).trim();
-  const mergeBase = git(repo, ['merge-base', base, 'HEAD']).trim();
-  const all = addedLines(repo, mergeBase);
+  const mergeBase = git(repo, ['merge-base', base, head]).trim();
+  const all = addedLines(repo, mergeBase, head);
   // A changed file that the diff reader did not see was not measured. Say so.
-  const status = git(repo, ['diff', '--name-status', '-z', '--no-relative', '--no-ext-diff', '-M40%', '--diff-filter=AMR', mergeBase, 'HEAD', '--', ...CODE_PATHS]).split('\0');
+  const status = git(repo, ['diff', '--name-status', '-z', '--no-relative', '--no-ext-diff', '-M40%', '--diff-filter=AMR', mergeBase, head, '--', ...CODE_PATHS]).split('\0');
   const unseen = [];
   while (status.length > 1) {
     const kind = status.shift();
@@ -258,17 +258,17 @@ export function check({ repo, base = 'origin/main', body = '' }) {
     // A pure rename, a mode change and an empty file have no hunk.
     if (kind !== 'R100' && !all.get(file)?.seen) unseen.push(file);
   }
-  const hidden = unseen.filter((f) => git(repo, ['diff', '--numstat', '--text', '--no-relative', '-M40%', mergeBase, 'HEAD', '--', `:(top,literal)${f}`])
+  const hidden = unseen.filter((f) => git(repo, ['diff', '--numstat', '--text', '--no-relative', '-M40%', mergeBase, head, '--', `:(top,literal)${f}`])
     .split('\n').some((l) => l && !l.startsWith('0\t0\t')));
   if (hidden.length) throw new Error(`cannot read the diff of ${JSON.stringify(hidden[0])}`);
   const added = new Map([...all].filter(([f, i]) => CODE.test(f) && !SKIP.test(f) && i.lines.size));
   // Rows are "mode type sha size<TAB>path". A big data file cannot be the only user of a name.
-  const names = git(repo, ['ls-tree', '-r', '-l', '-z', 'HEAD']).split('\0').filter(Boolean)
+  const names = git(repo, ['ls-tree', '-r', '-l', '-z', head]).split('\0').filter(Boolean)
     .map((r) => ({ f: r.slice(r.indexOf('\t') + 1), n: Number(r.slice(0, r.indexOf('\t')).split(/ +/)[3]) }))
     .filter(({ f, n }) => n < 1e6 && !/(^|\/)node_modules\//.test(f) && (CODE.test(f) || TEXT.test(f))).map(({ f }) => f);
-  const every = added.size ? readAll(repo, names) : new Map();
+  const every = added.size ? readAll(repo, names, head) : new Map();
   const texts = new Map([...every].filter(([f]) => CODE.test(f) && !SKIP.test(f)));
-  const found = [...copies(texts, added), ...unusedExports(repo, texts, added, every), ...oneOffFiles(added, every), ...weakTests(texts, added)];
+  const found = [...copies(texts, added), ...unusedExports(repo, texts, added, every, head), ...oneOffFiles(added, every), ...weakTests(texts, added)];
   const ok = new Map();
   const prose = body.replace(/\r/g, '').replace(/^ {0,3}(```|~~~)[^`\n]*\n[\s\S]*?^ {0,3}\1/gm, ''); // an example is not a statement
   for (const m of prose.matchAll(/^[ \t]*[-*]?[ \t]*Slop-ok:[ \t]*(?:`([^`\n]+)`|(\S+))[ \t]+[-\u2013\u2014]+[ \t]+(\S.{19,})$/gm)) ok.set(m[1] ?? m[2], m[3].trim());
@@ -286,11 +286,11 @@ export function main(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') json = true;
-    else if (['--repo', '--base', '--body-file'].includes(a) && argv[i + 1]) {
+    else if (['--repo', '--base', '--head', '--body-file'].includes(a) && argv[i + 1]) {
       const v = argv[++i];
       if (a === '--body-file') opt.body = fs.readFileSync(v, 'utf8'); else opt[a.slice(2)] = v;
     } else {
-      process.stderr.write('Usage: slop-check [--repo DIR] [--base REF] [--body-file FILE] [--json]\nExit: 0 clean, 1 findings, 2 usage, 3 not measured\n');
+      process.stderr.write('Usage: slop-check [--repo DIR] [--base REF] [--head REF] [--body-file FILE] [--json]\nExit: 0 clean, 1 findings, 2 usage, 3 not measured\n');
       return 2;
     }
   }

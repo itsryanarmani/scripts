@@ -6,6 +6,7 @@ It runs offline, and it judges added lines only. Old code never fails a new chan
 ```bash
 ./slop-check                              # compare HEAD with origin/main
 ./slop-check --base release --json        # another base, for a script
+./slop-check --head my-branch             # a branch that is not checked out
 ./slop-check --body-file pr-body.md       # read Slop-ok lines from the PR body
 ```
 
