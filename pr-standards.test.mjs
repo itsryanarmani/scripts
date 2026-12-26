@@ -233,11 +233,8 @@ test('rejects issue number zero and leading zeros in a branch name', () => {
   assert.equal(validateBranchName('cr-7-fix-the-thing', config).ok, true);
 });
 
-test('accepts a correctly formatted imperative title', () => {
-  assert.equal(validateTitle('[CR-142] Fix onboarding drop-off', 'cr', 142).ok, true);
-});
-
 test('checks every title rule', () => {
+  assert.equal(validateTitle('[CR-142] Fix onboarding drop-off', 'cr', 142).ok, true);
   const cases = [
     ['[PT-142] Fix onboarding drop-off', 'the prefix must match the configured prefix'],
     ['[CR-143] Fix onboarding drop-off', 'the issue number must match the branch'],
