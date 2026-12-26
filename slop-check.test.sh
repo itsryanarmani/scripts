@@ -16,6 +16,7 @@
 #                 28 framework exports  29 tool config  30 Go file  31 reason on the next line
 #                 32 example in a code block  33 path with a space  34 catch on two lines
 #                 35 catch text in a comment  36 regex in a test  37 file with a tab in its name
+#                 38 empty file and mode change  39 catch after a URL  40 catch in a block comment
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/slop-check.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
@@ -82,6 +83,9 @@ start; printf 'function f() { try { g(); } catch (e) {\n} }\nf(); h().catch(() =
 start; printf '// an empty catch {} hides errors\nconst s = "catch {}"; console.log(s);\n' | put src/f.ts; case_ "35 catch text in a comment" 0 '0 findings'
 start; printf 'test("r", () => {\n  const a = b.replace(/\\)/g, "");\n  expect(a).toBe("");\n});\n' | put src/a.test.ts; case_ "36 regex in a test" 0 '0 findings'
 start; echo 'export function orphan() { return 1; }' | put "src/a$(printf '\t')b.ts"; case_ "37 file with a tab in its name" 3 'not measured'
+start; : > "$repo/src/__init__.py"; chmod +x "$repo/src/main.ts"; case_ "38 empty file and mode change" 0 '0 findings'
+start; printf 'fetch("https://x.example/a").catch(() => {});\n' | put src/u.ts; case_ "39 catch after a URL" 1 'src/u.ts:1  empty-catch'
+start; printf '/* old:\ntry { g(); } catch {}\n*/\nconsole.log(1);\n' | put src/f.ts; case_ "40 catch in a block comment" 0 '0 findings'
 start; echo 'export function later() { return 1; }' | put src/later.ts; g stash -qu; g commit -qm empty --allow-empty; g stash pop -q
 out=$("$here/slop-check" --repo "$repo" --base base); rc=$?
 if [ $rc -eq 0 ]; then pass=$((pass+1)); echo "ok   24 dirty tree is not judged"; else fail=$((fail+1)); echo "FAIL 24 dirty tree is not judged: $out"; fi

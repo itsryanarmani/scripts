@@ -222,11 +222,12 @@ function weakTests(texts, added) {
     const helpers = [...text.matchAll(/(?:function\*?|const|let)\s+([\w$]+)\s*(?:=\s*(?:async\s*)?(?:\(|function|[\w$]+\s*=>)|\()/g)].map((m) => m[1]);
     for (const m of text.matchAll(/import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*['"][^'"]*(?:helper|fixture|assert|support|util|harness|testing|e2e|lib)[^'"]*['"]/gi)) helpers.push(...m[1].split(',').map((n) => n.trim().split(/\s+as\s+/).pop()));
     const calls = (body) => helpers.some((h) => h && new RegExp(`(?<![\\w$.])${h.replace(/\$/g, '\\$')}\\s*\\(`).test(body));
-    if (!TEST.test(file)) for (const m of text.matchAll(/\bcatch\s*(?:\([^()]*\))?\s*\{\s*\}|\.catch\(\s*(?:async\s*)?(?:\(\w*\)|\w+)\s*=>\s*\{\s*\}\s*\)/g)) {
+    // Blank out comments and strings, but keep every offset, so only code can match.
+    const code = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, (t) => t.replace(/[^\n]/g, t[0] === '/' ? '/' : '"'));
+    if (!TEST.test(file)) for (const m of code.matchAll(/\bcatch\s*(?:\([^()]*\))?\s*\{\s*\}|\.catch\(\s*(?:async\s*)?(?:\([^()]*\)|\w+|function\s*\([^()]*\))\s*(?:=>)?\s*\{\s*\}\s*\)/g)) {
       const line = text.slice(0, m.index).split('\n').length;
-      const before = lines[line - 1].slice(0, m.index - text.lastIndexOf('\n', m.index - 1) - 1);
-      if (!info.lines.has(line) || /^\s*(\*|\/\*)|\/\/|^[^"'`]*(["'`])(?:(?!\2).)*$/.test(before)) continue; // in a comment or a string
-      out.push({ file, line, rule: 'empty-catch', text: 'This hides every error. Handle it, or say in a comment why it is safe to ignore.' });
+      if (!info.lines.has(line)) continue;
+      out.push({ file, line, rule: 'empty-catch', text: 'This hides every error. Handle it, or say why it is safe in a comment inside the braces.' });
     }
     lines.forEach((l, i) => {
       if (!info.lines.has(i + 1)) return;
@@ -257,7 +258,8 @@ export function check({ repo, base = 'origin/main', body = '' }) {
     // A pure rename, a mode change and an empty file have no hunk.
     if (kind !== 'R100' && !all.get(file)?.seen) unseen.push(file);
   }
-  const hidden = unseen.filter((f) => git(repo, ['diff', '--numstat', '--text', '--no-relative', '-M40%', mergeBase, 'HEAD', '--', f]).trim());
+  const hidden = unseen.filter((f) => git(repo, ['diff', '--numstat', '--text', '--no-relative', '-M40%', mergeBase, 'HEAD', '--', `:(top,literal)${f}`])
+    .split('\n').some((l) => l && !l.startsWith('0\t0\t')));
   if (hidden.length) throw new Error(`cannot read the diff of ${JSON.stringify(hidden[0])}`);
   const added = new Map([...all].filter(([f, i]) => CODE.test(f) && !SKIP.test(f) && i.lines.size));
   // Rows are "mode type sha size<TAB>path". A big data file cannot be the only user of a name.
@@ -268,7 +270,7 @@ export function check({ repo, base = 'origin/main', body = '' }) {
   const texts = new Map([...every].filter(([f]) => CODE.test(f) && !SKIP.test(f)));
   const found = [...copies(texts, added), ...unusedExports(repo, texts, added, every), ...oneOffFiles(added, every), ...weakTests(texts, added)];
   const ok = new Map();
-  const prose = body.replace(/\r/g, '').replace(/^ {0,3}(```|~~~)[\s\S]*?^ {0,3}\1/gm, ''); // an example is not a statement
+  const prose = body.replace(/\r/g, '').replace(/^ {0,3}(```|~~~)[^`\n]*\n[\s\S]*?^ {0,3}\1/gm, ''); // an example is not a statement
   for (const m of prose.matchAll(/^[ \t]*[-*]?[ \t]*Slop-ok:[ \t]*(?:`([^`\n]+)`|(\S+))[ \t]+[-\u2013\u2014]+[ \t]+(\S.{19,})$/gm)) ok.set(m[1] ?? m[2], m[3].trim());
   found.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
   return {
