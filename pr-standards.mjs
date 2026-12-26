@@ -74,6 +74,7 @@ export const DEFAULT_CONFIG = {
   maxLines: 500,
   maxFiles: 40,
   maxTopLevelDirs: 3,
+  maxNewUnitTests: 0,
   minBodyChars: 120,
   maxBaseCommitsBehind: 10,
   bannedCommitTrailers: DEFAULT_BANNED_COMMIT_TRAILERS,
@@ -1435,6 +1436,57 @@ export function checkSize(summary, config) {
   return { failures, warnings };
 }
 
+// Unit tests only grew. Every agent had the rule "no unit tests after the code"
+// in its instructions and wrote them anyway, so the number is measured here.
+// The count is net over the whole diff: a rewrite, a move or a better test in
+// place of a weak one is free. E2E and browser tests are the kind the fleet
+// wants, so they are never counted.
+const UNIT_TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\/.*\.[cm]?[jt]sx?$|_test\.(?:go|py)$|(?:^|\/)(?:test_[^/]+|tests)\.py$|Tests?\.swift$|\.rs$/;
+// A Rust source file can hold its tests, so only a file of tests gets the estimate below.
+const RUST_TEST_FILE_RE = /(?:^|\/)tests\/|(?:^|[/_])tests?\.rs$/;
+const E2E_TEST_FILE_RE = /(?:^|[/._-])(?:e2e|playwright|cypress|UITests?)(?=[/._-])|\.browser\.(?:test|spec)\.|(?:^|\/)tests?\/browser\/|UITests?\.swift$/;
+const UNIT_TEST_CASE_RE = /^\s*(?:(?:test|f?it)(?!\.(?:describe|before|after|use|step|configure|extend|setTimeout))(?:\.\w+)*\s*[(`]|Deno\.test\s*\(|func Test(?!Main\()\w+\(|(?:async\s+)?def test_\w+|func test\w+\(\)|@Test\b|#\[(?:\w+::)?(?:test|test_case|rstest)\b)/;
+const UNIT_TEST_REASON_RE = /^\s*(?:[-*]\s+)?Unit-test:\s*`?([^\s`]+)`?\s+[-\u2013\u2014]+\s+(?=.*(?:#\d+|https:\/\/))\S.{19,}$/gm;
+const MAX_EXPLAINED_UNIT_TESTS = 3;
+// GitHub sends no diff for a very large file. Then the changed lines give an estimate.
+const LINES_PER_UNIT_TEST = 15;
+
+export function checkUnitTests(files, body, config = DEFAULT_CONFIG) {
+  const explained = new Set(
+    [...visibleBody(body, { unmatchedFenceHides: true }).matchAll(UNIT_TEST_REASON_RE)].map((match) => match[1]),
+  );
+  const grown = [];
+  let net = 0;
+  let cleared = 0;
+  for (const file of files) {
+    const name = String(file.filename || '');
+    if (!UNIT_TEST_FILE_RE.test(name) || E2E_TEST_FILE_RE.test(name)) continue;
+    let delta = 0;
+    if (typeof file.patch === 'string') {
+      for (const line of file.patch.split('\n')) {
+        if (!UNIT_TEST_CASE_RE.test(line.slice(1))) continue;
+        if (line.startsWith('+')) delta += 1;
+        else if (line.startsWith('-')) delta -= 1;
+      }
+    } else if (!name.endsWith('.rs') || RUST_TEST_FILE_RE.test(name)) {
+      const lines = (file.additions || 0) - (file.deletions || 0);
+      delta = Math.sign(lines) * Math.ceil(Math.abs(lines) / LINES_PER_UNIT_TEST);
+    }
+    net += delta;
+    if (delta > 0) {
+      grown.push(name);
+      if (explained.has(name)) cleared += delta;
+    }
+  }
+  if (net - Math.min(cleared, MAX_EXPLAINED_UNIT_TESTS) <= config.maxNewUnitTests) return { failures: [] };
+  return { failures: [fail(
+    'new unit tests',
+    `${net} more unit test case${net === 1 ? '' : 's'} than before, in ${grown.slice(0, 3).join(', ')}${grown.length > 3 ? ` and ${grown.length - 3} more` : ''}`,
+    `${config.maxNewUnitTests} more, or up to ${MAX_EXPLAINED_UNIT_TESTS} that reproduce a real bug`,
+    'Delete them, or cover the change with an end-to-end test. For a bug that really happened, add this line to the body: `Unit-test: <path> - reproduces #<issue>, <what broke>`.',
+  )] };
+}
+
 function repoRoot() {
   try {
     return execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
@@ -1447,7 +1499,7 @@ export function validateConfig(config) {
   if (!isValidPrefix(config.prefix)) throw new ConfigurationError('prefix must be 2-4 lowercase letters');
   if (typeof config.requireIssue !== 'boolean') throw new ConfigurationError('requireIssue must be true or false');
   if (typeof config.allowChoreEscape !== 'boolean') throw new ConfigurationError('allowChoreEscape must be true or false');
-  for (const field of ['maxLines', 'maxFiles', 'maxTopLevelDirs', 'minBodyChars', 'maxBaseCommitsBehind']) {
+  for (const field of ['maxLines', 'maxFiles', 'maxTopLevelDirs', 'maxNewUnitTests', 'minBodyChars', 'maxBaseCommitsBehind']) {
     if (!Number.isInteger(config[field]) || config[field] < 0) throw new ConfigurationError(`${field} must be a non-negative integer`);
   }
   if (!Array.isArray(config.bannedCommitTrailers) || !config.bannedCommitTrailers.every((value) => typeof value === 'string' && value.length > 0 && value === value.trim())) throw new ConfigurationError('bannedCommitTrailers must be an array of non-empty strings with no leading or trailing whitespace');
@@ -2408,6 +2460,9 @@ async function runPr(options) {
     failures.push(...proofResult.failures);
     warnings.push(...proofResult.warnings);
     if (proofResult.failures.length === 0) passes.push('proof of work');
+    const unitTestResult = checkUnitTests(files, pull.body || '', config);
+    failures.push(...unitTestResult.failures);
+    if (unitTestResult.failures.length === 0) passes.push('no new unit tests');
   }
   const sizeResult = checkSize(summary, config);
   // The line cap and the file cap are lifted, and only for a promotion.

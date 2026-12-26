@@ -255,6 +255,7 @@ would change every commit id in eight active repos to remove a cosmetic line.
 | Empty diff (0 counted files and 0 counted lines) | exactly zero | fail |
 | Closing issue references | not exactly **1** | fail |
 | Top-level directories touched | more than 3 | warn |
+| Unit test cases, added minus removed | more than **0** | fail |
 
 The boundaries are inclusive: 500 counted lines passes, 501 fails. "Under 500" in
 prose and a bare `500` in a table are not the same rule, so the table is the rule.
@@ -303,6 +304,24 @@ commits, because a branch-shaped promotion is a shape an author can build, and
 a merge commit can carry hand-written conflict resolutions that nobody reviewed.
 Where the head ref points is not a shape anyone can build: reaching the default
 branch already costs a pull request each time.
+
+**Unit tests cannot grow.** Agents wrote unit tests after the code on almost
+every change, even with a written rule against it. Those tests restate the code:
+they pass on the day they are written and fail only when somebody changes the
+code on purpose. The check counts test cases over the whole diff, so you can
+move, rewrite or replace a test for free. End-to-end and browser tests do not
+count. Rename a unit test to `e2e` only if it starts the real product. When GitHub
+sends no diff for a very large file, the check estimates one case per 15 lines.
+
+One exception: a test that reproduces a bug that really happened. Name the bug
+in the body, one line per file. Three such cases fit in one pull request.
+
+```text
+Unit-test: src/billing/refund.test.ts - reproduces #812, a refund sent twice
+```
+
+A library whose only surface is a function can set `maxNewUnitTests` in its own
+config. The checker reads that number from the base branch.
 
 **Atomic means one concern.** The mechanical proxies above catch the obvious
 cases. Whether a PR really does one thing is a judgement, and that judgement
