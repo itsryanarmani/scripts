@@ -11,16 +11,20 @@ const CODE = /\.([cm]?[jt]sx?|py|go|rs|swift|kt|java|rb|sh|css|scss)$/;
 // Other files that can name code: config, workflows, markup.
 const TEXT = /\.(json|jsonc|ya?ml|toml|html|vue|svelte|astro|md|mdx|plist|gradle|tf|rules|env\.example)$|(^|\/)(Dockerfile|Makefile|\.[^/]*rc)$/;
 const JS = /\.[cm]?[jt]sx?$/;
-const SKIP = /(^|\/)(node_modules|vendor|dist|build|out|generated|migrations|__snapshots__|fixtures|third_party)\/|\.(generated|gen|min|d)\.[^/]+$|(^|\/)(worker-configuration|routeTree\.gen)/;
+const SKIP = /(^|\/)(node_modules|vendor|dist|build|out|generated|__generated__|migrations|__snapshots__|fixtures|third_party)\/|\.(generated|gen|min|d)\.[^/]+$|\.pb\.\w+$|(^|\/)(worker-configuration|routeTree\.gen)/;
 const TEST = /\.(test|spec|e2e|proof|fixture)s?\.[^/]+$|(^|\/)(e2e|tests?|__tests__|testing)\//;
 // A runner finds these by pattern, so nothing names them.
 const RUN_BY_GLOB = /\.(test|spec)\.[^/]+$|(^|\/)test_[^/]+\.py$|_test\.(go|py)$/;
 // Settings that look alike are data, not logic.
 const SETTINGS = /\.config\.[^/]+$|(^|\/)(theme|tokens|messages|locales?)(\/|\.)/;
+const CODE_PATHS = CODE.source.match(/py|go|rs|swift|kt|java|rb|sh|css|scss/g).concat('js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts').map((e) => `*.${e}`);
 const BLOCK = 15;
 // Names that a framework reads by convention, so no import exists.
 const BY_NAME = new Set(('default GET POST PUT PATCH DELETE HEAD OPTIONS metadata viewport generateMetadata generateViewport generateStaticParams '
   + 'config middleware proxy loader action meta links headers handler fetch scheduled queue email runtime dynamic revalidate dynamicParams fetchCache '
+  + 'onRequestGet onRequestPost onRequestPut onRequestPatch onRequestDelete onRequestHead onRequestOptions getServerSideProps getStaticProps '
+  + 'getStaticPaths getInitialProps prerender ErrorBoundary HydrateFallback clientLoader clientAction shouldRevalidate generateSitemaps '
+  + 'generateImageMetadata unstable_settings load actions ssr csr entries '
   + 'preferredRegion maxDuration Route register onRequest onRequestError instrumentation alt size contentType').split(' '));
 
 function git(repo, args, input) {
@@ -29,7 +33,8 @@ function git(repo, args, input) {
 
 // Added line numbers per file, at HEAD. Renames keep their history, so moved code is not new.
 function addedLines(repo, base) {
-  const out = git(repo, ['-c', 'core.quotePath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', '-M40%', base, 'HEAD']);
+  const out = git(repo, ['-c', 'core.quotePath=false', 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--text', '--no-relative',
+    '--inter-hunk-context=0', '--src-prefix=a/', '--dst-prefix=b/', '-M40%', base, 'HEAD', '--', ...CODE_PATHS]);
   const files = new Map();
   let file = null;
   let isNew = false;
@@ -41,6 +46,7 @@ function addedLines(repo, base) {
       files.set(file, { isNew, lines: new Set() });
     } else if (file !== null) {
       const m = /^@@ -\S+ \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (m) files.get(file).seen = true;
       if (m) for (let i = 0, n = m[2] === undefined ? 1 : Number(m[2]); i < n; i++) files.get(file).lines.add(Number(m[1]) + i);
     }
   }
@@ -153,7 +159,7 @@ function unusedExports(repo, texts, added, all) {
   for (const [file, info] of added) {
     const text = texts.get(file);
     // A schema tool reads every export of a schema folder.
-    if (!text || !JS.test(file) || TEST.test(file) || /(^|\/)schema(\/|\.)/.test(file)) continue;
+    if (!text || !JS.test(file) || TEST.test(file) || /\.stories\./.test(file) || /(^|\/)schema(\/|\.)/.test(file)) continue;
     text.split('\n').forEach((l, i) => {
       if (!info.lines.has(i + 1)) return;
       const m = /^export (?:async )?(?:function\*?|const|let|class) ([A-Za-z_$][\w$]*)/.exec(l);
@@ -178,8 +184,9 @@ function oneOffFiles(added, all) {
   for (const [file, info] of added) {
     const name = path.posix.basename(file);
     if (!info.isNew || !CODE.test(file) || SKIP.test(file) || RUN_BY_GLOB.test(file)) continue;
-    const root = !file.includes('/');
-    if (!(/(^|\/)scripts\//.test(file) || /(^|[-_.])(proof|probe|repro|scratch|tmp|oneoff|one-off)([-_.]|$)/.test(name) || (root && /\.config\./.test(name)))) continue;
+    // Only scripts: Go, Swift and Rust never name a file to use it.
+    if (!/\.(sh|py|rb|[cm]?[jt]s)$/.test(name)) continue;
+    if (!(/(^|\/)scripts\//.test(file) || /(^|[-_.])(proof|probe|repro|scratch|tmp|oneoff|one-off)([-_.]|$)/.test(name))) continue;
     if (/^(index|main|mod|conftest|vite|vitest|playwright|next|eslint|tailwind|postcss)\b[^-]*\.(config\.)?[^.]+$/.test(name)) continue;
     files.push({ file, stem: name.replace(/\.[^.]+$/, '') });
   }
@@ -197,6 +204,7 @@ function callBody(lines, start) {
     const c = text[i];
     if (quote) { if (c === '\\') i++; else if (c === quote) quote = null; continue; }
     if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+    if (c === '/' && text[i + 1] !== '/' && /[*(\\[]|[(,=:&|!?]\s*$/.test(text[i + 1] + text.slice(Math.max(0, i - 3), i))) return null; // a comment block or a regex
     if (c === '/' && text[i + 1] === '/') { i = text.indexOf('\n', i); if (i < 0) return null; continue; }
     if (c === '(') depth++;
     else if (c === ')' && --depth === 0) return text.slice(0, i + 1);
@@ -214,15 +222,20 @@ function weakTests(texts, added) {
     const helpers = [...text.matchAll(/(?:function\*?|const|let)\s+([\w$]+)\s*(?:=\s*(?:async\s*)?(?:\(|function|[\w$]+\s*=>)|\()/g)].map((m) => m[1]);
     for (const m of text.matchAll(/import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*['"][^'"]*(?:helper|fixture|assert|support|util|harness|testing|e2e|lib)[^'"]*['"]/gi)) helpers.push(...m[1].split(',').map((n) => n.trim().split(/\s+as\s+/).pop()));
     const calls = (body) => helpers.some((h) => h && new RegExp(`(?<![\\w$.])${h.replace(/\$/g, '\\$')}\\s*\\(`).test(body));
+    if (!TEST.test(file)) for (const m of text.matchAll(/\bcatch\s*(?:\([^()]*\))?\s*\{\s*\}|\.catch\(\s*(?:async\s*)?(?:\(\w*\)|\w+)\s*=>\s*\{\s*\}\s*\)/g)) {
+      const line = text.slice(0, m.index).split('\n').length;
+      const before = lines[line - 1].slice(0, m.index - text.lastIndexOf('\n', m.index - 1) - 1);
+      if (!info.lines.has(line) || /^\s*(\*|\/\*)|\/\/|^[^"'`]*(["'`])(?:(?!\2).)*$/.test(before)) continue; // in a comment or a string
+      out.push({ file, line, rule: 'empty-catch', text: 'This hides every error. Handle it, or say in a comment why it is safe to ignore.' });
+    }
     lines.forEach((l, i) => {
       if (!info.lines.has(i + 1)) return;
       const same = /expect\(\s*(true|false|1|0|null|undefined|"[^"]*"|'[^']*')\s*\)\.(?:toBe|toEqual|toStrictEqual)\(\s*\1\s*\)/.exec(l);
       if (same) out.push({ file, line: i + 1, rule: 'test-cannot-fail', text: `${same[0]} is always true. Check the real result.` });
-      if (/\bcatch\s*(\([^)]*\))?\s*\{\s*\}/.test(l) && !TEST.test(file)) out.push({ file, line: i + 1, rule: 'empty-catch', text: 'This hides every error. Handle it, or say in a comment why it is safe to ignore.' });
       if (!TEST.test(file) || !/^\s*(?:it|test)\(\s*["'`]/.test(l)) return;
       const body = callBody(lines, i);
-      const inner = body?.slice(body.indexOf('=>'));
-      if (body && /=>|function/.test(body) && !calls(inner) && !/expect|assert|should|throw|verify|check|fail|prove|ensure|must|waitFor/i.test(inner)) {
+      const inner = body?.slice(body.search(/=>|function/));
+      if (body && /=>|function/.test(body) && !calls(inner) && !/expect|assert|should|throw|verify|check|fail|prove|ensure|must|waitFor|\bt\.\w+\(/i.test(inner)) {
         out.push({ file, line: i + 1, rule: 'test-cannot-fail', text: 'This test checks nothing, so it passes for any result. Add an assertion or remove it.' });
       }
     });
@@ -231,8 +244,21 @@ function weakTests(texts, added) {
 }
 
 export function check({ repo, base = 'origin/main', body = '' }) {
+  repo = git(repo, ['rev-parse', '--show-toplevel']).trim();
   const mergeBase = git(repo, ['merge-base', base, 'HEAD']).trim();
   const all = addedLines(repo, mergeBase);
+  // A changed file that the diff reader did not see was not measured. Say so.
+  const status = git(repo, ['diff', '--name-status', '-z', '--no-relative', '--no-ext-diff', '-M40%', '--diff-filter=AMR', mergeBase, 'HEAD', '--', ...CODE_PATHS]).split('\0');
+  const unseen = [];
+  while (status.length > 1) {
+    const kind = status.shift();
+    if (kind[0] === 'R') status.shift(); // the old name
+    const file = status.shift();
+    // A pure rename, a mode change and an empty file have no hunk.
+    if (kind !== 'R100' && !all.get(file)?.seen) unseen.push(file);
+  }
+  const hidden = unseen.filter((f) => git(repo, ['diff', '--numstat', '--text', '--no-relative', '-M40%', mergeBase, 'HEAD', '--', f]).trim());
+  if (hidden.length) throw new Error(`cannot read the diff of ${JSON.stringify(hidden[0])}`);
   const added = new Map([...all].filter(([f, i]) => CODE.test(f) && !SKIP.test(f) && i.lines.size));
   // Rows are "mode type sha size<TAB>path". A big data file cannot be the only user of a name.
   const names = git(repo, ['ls-tree', '-r', '-l', '-z', 'HEAD']).split('\0').filter(Boolean)
@@ -242,7 +268,8 @@ export function check({ repo, base = 'origin/main', body = '' }) {
   const texts = new Map([...every].filter(([f]) => CODE.test(f) && !SKIP.test(f)));
   const found = [...copies(texts, added), ...unusedExports(repo, texts, added, every), ...oneOffFiles(added, every), ...weakTests(texts, added)];
   const ok = new Map();
-  for (const m of body.matchAll(/^\s*[-*]?\s*Slop-ok:\s*`?([^\s`]+?)`?\s+[-\u2013\u2014]+\s+(.{20,})$/gm)) ok.set(m[1], m[2].trim());
+  const prose = body.replace(/\r/g, '').replace(/^ {0,3}(```|~~~)[\s\S]*?^ {0,3}\1/gm, ''); // an example is not a statement
+  for (const m of prose.matchAll(/^[ \t]*[-*]?[ \t]*Slop-ok:[ \t]*(?:`([^`\n]+)`|(\S+))[ \t]+[-\u2013\u2014]+[ \t]+(\S.{19,})$/gm)) ok.set(m[1] ?? m[2], m[3].trim());
   found.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
   return {
     files: added.size,

@@ -12,6 +12,10 @@
 #                 19 reset helper for tests  20 docs-only change
 #   Gate:         21 Slop-ok clears that path only  22 short reason clears nothing
 #                 23 unreadable base exits 3, never 0  24 dirty tree is not judged
+#   Review found: 25 run from a subfolder  26 user git settings  27 function() test
+#                 28 framework exports  29 tool config  30 Go file  31 reason on the next line
+#                 32 example in a code block  33 path with a space  34 catch on two lines
+#                 35 catch text in a comment  36 regex in a test  37 file with a tab in its name
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/slop-check.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
@@ -64,6 +68,20 @@ two() { start; echo 'export function orphan() { return 1; }' | put src/orphan.ts
 two; echo '- Slop-ok: `src/orphan.ts` - the next change in this stack calls it' > "$tmp/body"; case_ "21 Slop-ok clears that path only" 1 '^slop-check: 1 findings' --body-file "$tmp/body"
 two; echo 'Slop-ok: src/orphan.ts - fine' > "$tmp/body"; case_ "22 short reason clears nothing" 1 '^slop-check: 2 findings' --body-file "$tmp/body"
 start; case_ "23 unreadable base exits 3" 3 'not measured' --base no-such-ref
+bad() { start; echo 'export function orphan() { return 1; }' | put src/orphan.ts; }
+bad; root=$repo; g add -A; g commit -qm c; repo="$root/src"; case_ "25 run from a subfolder" 1 'src/orphan.ts:1  unused-export'; repo=$root
+bad; g config diff.noprefix true; g config diff.relative true; case_ "26 user git settings" 1 'src/orphan.ts:1  unused-export'; g config --unset diff.noprefix; g config --unset diff.relative
+start; printf 'it("adds", function () {\n  expect(f(1)).toBe(2);\n});\n' | put src/a.test.ts; case_ "27 function() test" 0 '0 findings'
+start; echo 'export const Primary = {};' | put src/a.stories.tsx; echo 'export async function onRequestGet() {}' | put functions/a.ts; case_ "28 framework exports" 0 '0 findings'
+start; echo 'export default {};' | put drizzle.config.ts; case_ "29 tool config" 0 '0 findings'
+start; echo 'package health' | put internal/health/probe.go; case_ "30 Go file" 0 '0 findings'
+bad; printf 'Slop-ok: src/orphan.ts -\n\n## What this change does in detail\n' > "$tmp/body"; case_ "31 reason on the next line" 1 '^slop-check: 1 findings' --body-file "$tmp/body"
+bad; printf '```text\nSlop-ok: src/orphan.ts - this is only an example line\n```\n' > "$tmp/body"; case_ "32 example in a code block" 1 '^slop-check: 1 findings' --body-file "$tmp/body"
+start; echo 'export function orphan() { return 1; }' | put 'src/two words.ts'; echo 'Slop-ok: `src/two words.ts` - the next change in this stack calls it' > "$tmp/body"; case_ "33 path with a space" 0 '^accepted' --body-file "$tmp/body"
+start; printf 'function f() { try { g(); } catch (e) {\n} }\nf(); h().catch(() => {});\n' | put src/f.ts; case_ "34 catch on two lines" 1 '^slop-check: 2 findings'
+start; printf '// an empty catch {} hides errors\nconst s = "catch {}"; console.log(s);\n' | put src/f.ts; case_ "35 catch text in a comment" 0 '0 findings'
+start; printf 'test("r", () => {\n  const a = b.replace(/\\)/g, "");\n  expect(a).toBe("");\n});\n' | put src/a.test.ts; case_ "36 regex in a test" 0 '0 findings'
+start; echo 'export function orphan() { return 1; }' | put "src/a$(printf '\t')b.ts"; case_ "37 file with a tab in its name" 3 'not measured'
 start; echo 'export function later() { return 1; }' | put src/later.ts; g stash -qu; g commit -qm empty --allow-empty; g stash pop -q
 out=$("$here/slop-check" --repo "$repo" --base base); rc=$?
 if [ $rc -eq 0 ]; then pass=$((pass+1)); echo "ok   24 dirty tree is not judged"; else fail=$((fail+1)); echo "FAIL 24 dirty tree is not judged: $out"; fi
