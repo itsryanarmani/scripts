@@ -1,0 +1,9 @@
+#!/usr/bin/env node
+// Launcher. The checker lives in slop-check.mjs.
+import('./slop-check.mjs')
+  .then(({ main }) => main(process.argv.slice(2)))
+  .then((status) => { process.exitCode = status; })
+  .catch((error) => {
+    process.stderr.write(`slop-check: not measured: ${error.message || error}\n`);
+    process.exitCode = 3;
+  });
