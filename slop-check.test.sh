@@ -17,7 +17,7 @@
 #                 32 example in a code block  33 path with a space  34 catch on two lines
 #                 35 catch text in a comment  36 regex in a test  37 file with a tab in its name
 #                 38 empty file and mode change  39 catch after a URL  40 catch in a block comment
-#                 41 branch that is not checked out, 42-43 template literal
+#                 41 branch that is not checked out, 42-44 template literal
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/slop-check.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
@@ -90,6 +90,7 @@ start; printf '/* old:\ntry { g(); } catch {}\n*/\nconsole.log(1);\n' | put src/
 bad; g add -A; g commit -qm c; g branch -f other; start; case_ "41 branch that is not checked out" 1 'src/orphan.ts:1  unused-export' --head other
 start; printf 'console.log(`<script>try { a() } catch (e) {}</script>`);\n' | put src/f.ts; case_ "42 catch text in a template" 0 '0 findings'
 start; printf 'const id = 1;\nfetch(`https://x.example/${id}`).catch(() => {});\n' | put src/f.ts; case_ "43 catch after a URL template" 1 'src/f.ts:2  empty-catch'
+start; { echo 'const re = /[`]/; console.log(re,'; for i in $(seq 40); do printf '${a}'; done; echo ');'; } | put src/f.js; case_ "44 unpaired backtick does not hang" 0 '0 findings'
 start; echo 'export function later() { return 1; }' | put src/later.ts; g stash -qu; g commit -qm empty --allow-empty; g stash pop -q
 out=$("$here/slop-check" --repo "$repo" --base base); rc=$?
 if [ $rc -eq 0 ]; then pass=$((pass+1)); echo "ok   24 dirty tree is not judged"; else fail=$((fail+1)); echo "FAIL 24 dirty tree is not judged: $out"; fi

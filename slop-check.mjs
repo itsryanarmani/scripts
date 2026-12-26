@@ -223,7 +223,7 @@ function weakTests(texts, added) {
     for (const m of text.matchAll(/import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*['"][^'"]*(?:helper|fixture|assert|support|util|harness|testing|e2e|lib)[^'"]*['"]/gi)) helpers.push(...m[1].split(',').map((n) => n.trim().split(/\s+as\s+/).pop()));
     const calls = (body) => helpers.some((h) => h && new RegExp(`(?<![\\w$.])${h.replace(/\$/g, '\\$')}\\s*\\(`).test(body));
     // Blank out comments and strings, but keep every offset, so only code can match.
-    const code = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|\$\{[^{}`]*\}|[^`\\])*`/g, (t) => t.replace(/[^\n]/g, t[0] === '/' ? '/' : '"'));
+    const code = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|\$\{[^{}`]*\}|\$(?!\{)|[^`\\$])*`/g, (t) => t.replace(/[^\n]/g, t[0] === '/' ? '/' : '"'));
     if (!TEST.test(file)) for (const m of code.matchAll(/\bcatch\s*(?:\([^()]*\))?\s*\{\s*\}|\.catch\(\s*(?:async\s*)?(?:\([^()]*\)|\w+|function\s*\([^()]*\))\s*(?:=>)?\s*\{\s*\}\s*\)/g)) {
       const line = text.slice(0, m.index).split('\n').length;
       if (!info.lines.has(line)) continue;
