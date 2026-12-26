@@ -12,6 +12,7 @@ import {
   checkProof,
   checkBaseBranchAge,
   checkSize,
+  checkUnitTests,
   countClosingReferences,
   validateCommits,
   validateConfig,
@@ -3010,3 +3011,39 @@ for (const [name, evidence, accepted] of [
     assert.equal(result.failures.some((f) => f.check === '## How I verified'), !accepted);
   });
 }
+
+// Written before the check. Each row is one way the unit test limit can go wrong.
+test('a pull request cannot grow the number of unit tests', () => {
+  const cases = (n, sign = '+') => Array.from({ length: n }, (_, i) => `${sign}  it('case ${i}', () => {});`).join('\n');
+  const file = (filename, patch, extra = {}) => ({ filename, patch, additions: 1, deletions: 0, ...extra });
+  const why = (name) => `Unit-test: ${name} - reproduces #12, a refund that was sent twice`;
+  const rows = [
+    ['one new case', [file('src/a.test.ts', cases(1))], '', 1],
+    ['a new case that replaces an old one', [file('src/a.test.ts', `${cases(2, '-')}\n${cases(2)}`)], '', 0],
+    ['cases moved to another file', [file('src/a.test.ts', cases(3, '-')), file('src/b.test.ts', cases(3))], '', 0],
+    ['fewer cases', [file('src/a.test.ts', cases(9, '-'))], '', 0],
+    ['an edit inside a case', [file('src/a.test.ts', '+  expect(a).toBe(2);')], '', 0],
+    ['a table and a modifier', [file('src/a.test.ts', '+test.each([1])("x", () => {});\n+it.only("y", () => {});')], '', 1],
+    ['a commented case', [file('src/a.test.ts', "+  // it('x', () => {});")], '', 0],
+    ['a call that only ends in test', [file('src/a.test.ts', '+  latest("x"); regex.test("x");')], '', 0],
+    ['Go, Python, Rust and Swift', [file('a_test.go', '+func TestX(t *testing.T) {'), file('tests/test_a.py', '+    def test_x(self):'), file('tests/a.rs', '+#[test]'), file('AppTests/ATests.swift', '+    func testX() {')], '', 1],
+    ['a test inside a Rust source file', [file('src/lib.rs', '+    #[tokio::test]')], '', 1],
+    ['test words in product code', [file('src/a.ts', cases(4))], '', 0],
+    ['end-to-end tests', [file('tests/e2e/a.spec.ts', cases(4)), file('src/a.e2e.test.ts', cases(4)), file('src/a.browser.test.ts', cases(4)), file('apps/web/playwright/a.spec.ts', cases(4))], '', 0],
+    ['an explained regression', [file('src/a.test.ts', cases(1))], why('src/a.test.ts'), 0],
+    ['an explained path with backticks', [file('src/a.test.ts', cases(1))], why('`src/a.test.ts`'), 0],
+    ['a reason that names no bug', [file('src/a.test.ts', cases(1))], 'Unit-test: src/a.test.ts - covers the new helper well', 1],
+    ['a reason for another file', [file('src/a.test.ts', cases(1))], why('src/b.test.ts'), 1],
+    ['a reason inside a code block', [file('src/a.test.ts', cases(1))], `\`\`\`\n${why('src/a.test.ts')}\n\`\`\``, 1],
+    ['more cases than a reason can clear', [file('src/a.test.ts', cases(4))], why('src/a.test.ts'), 1],
+    ['a new test file with no readable diff', [file('src/a.test.ts', undefined, { status: 'added' })], '', 1],
+    ['a deleted test file with no readable diff', [file('src/a.test.ts', undefined, { status: 'removed' })], '', 0],
+    ['a renamed test file with no changed line', [file('src/a.test.ts', undefined, { status: 'renamed', additions: 0 })], '', 0],
+  ];
+  for (const [name, files, body, failures] of rows) {
+    assert.equal(checkUnitTests(files, body, config).failures.length, failures, name);
+  }
+  const two = [file('src/a.test.ts', cases(2))];
+  assert.equal(checkUnitTests(two, '', { ...config, maxNewUnitTests: 2 }).failures.length, 0, 'a repo can raise the limit');
+  assert.throws(() => validateConfig({ ...config, maxNewUnitTests: -1 }), /maxNewUnitTests/);
+});
