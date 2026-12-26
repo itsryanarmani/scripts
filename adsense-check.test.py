@@ -160,7 +160,7 @@ def main():
         ("trickle body hits deadline", base, lambda: site(ads=("trickle",)), ["deadline exceeded"], FAST, 1.0, True),
         ("header trickle hits deadline", base, lambda: site(ads=("hdrtrickle",)), ["deadline exceeded"], FAST, 1.0),
         ("chunked trickle hits deadline", base, lambda: site(ads=("chunktrickle",)), ["deadline exceeded"], FAST, 1.0),
-        ("slow parse hits deadline", base, page(SLOWPAGE), ["FAIL run:", "deadline exceeded", "adsense-check: failed"], FAST, 1.6, False, "1"),
+        ("slow parse hits deadline", base, page(SLOWPAGE), ["FAIL run:", "deadline exceeded", "adsense-check: failed"], FAST, 1.6, False, "3"),
     ]
     if resolves("www.localhost"):
         rows.append(("www to apex redirect passes", f"http://www.localhost:{port}",

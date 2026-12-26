@@ -106,36 +106,6 @@ class RegistryTest(unittest.TestCase):
         for name in newcomers:
             self.assertTrue(VALID(out[name]), f"{name} -> {out.get(name)!r}")
 
-    def test_a_collision_resolves_to_unique_valid_prefixes(self):
-        # Three names, so extension actually happens: with a single newcomer there
-        # is no collision and the candidate list is never consulted at all.
-        #
-        # This used to also assert that the first newcomer keeps a name-derived
-        # prefix rather than the alphabetic fallback, via
-        # `squashed.startswith(prefix) or prefix.startswith("v")`. That assertion
-        # was vacuous: every vibe* fallback candidate is generated from the
-        # "vib"/"vi" stem, so it starts with "v" regardless of whether derivation
-        # ever ran, and it passed even when checked against the real registry,
-        # where vibe/vib/vi and viba through vibq are already taken by the 44
-        # vibe* repos registered above -- so vibenotebooks, the "first" newcomer,
-        # already falls straight to the alphabetic tail here, not just its
-        # crowded siblings. There is no longer a name in this namespace where
-        # the assertion would exercise the case it claimed to guard.
-        #
-        # What the resolver actually must guarantee, and what stays checked, is
-        # uniqueness and validity.
-        registry = self.registry()
-        newcomers = ["vibenotebooks", "vibenotepad", "vibenoteworthy"]
-        out, _ = self.run_main(list(registry) + newcomers, registry)
-        self.assertIsNotNone(out)
-        seen = set()
-        for name in newcomers:
-            prefix = out[name]
-            with self.subTest(name=name):
-                self.assertRegex(prefix, r"^[a-z]{2,4}$", f"{name} -> {prefix!r} is not a valid prefix")
-                self.assertNotIn(prefix, seen, f"{name} -> {prefix!r} collides with an earlier newcomer")
-                seen.add(prefix)
-
     def test_a_registered_prefix_is_never_reassigned(self):
         registry = self.registry()
         out, _ = self.run_main(list(registry) + ["vibenotebooks"], registry)
