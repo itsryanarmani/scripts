@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Runs the real runner-host-maint.sh against a fake fleet. Linux, as root. No real runner is touched.
+#
+#   case       state of the runner                      must happen
+#   idle       no job                                   caches and checkouts go; .config, .bun/bin, _tool stay
+#   linked     home/.bun is a link to another folder    that folder keeps its files
+#   busy       a job runs                               nothing goes, the listener was never paused
+#   late       a job arrives during the pause           nothing goes, the job lives, the listener runs
+#   off        the service is stopped                   nothing goes
+#   dead       the service is down after the clean      exit 4, the runner after it keeps its files
+#   killed     the cleaner dies during the pause        the listener runs again
+#   rooted     root owns one of the caches             exit 5, and the log names that folder
+#   leftover   an earlier cleaner was killed hard       its trash goes, its paused listener runs again
+#   under      the disk is under the --over limit       nothing goes
+set -uo pipefail
+[[ "$(id -u)" == 0 && "$(uname)" == Linux ]] || { echo "needs root on Linux" >&2; exit 2; }
+script="$(cd "$(dirname "$0")" && pwd)/runner-host-maint.sh"
+t="$(mktemp -d)"; chmod 755 "$t"; mkdir "$t/bin"; bad=0
+trap 'pkill -f "^$t/root/"; rm -rf "${t:?}"' EXIT
+
+cat >"$t/bin/systemctl" <<S
+#!/bin/bash
+name="\${2:-}"; [[ "\$1" == is-active ]] && name="\$3"; name="\${name#actions.runner.}"; name="\${name%.service}"
+case "\$1" in
+  list-unit-files) for d in $t/root/*/; do echo "actions.runner.\$(basename "\$d").service enabled"; done ;;
+  show) echo "$t/root/\$name" ;;
+  is-active) [[ ! -e "$t/root/\$name/.off" ]] || exit 3
+    # "dead": up at the first look, down at the second.
+    [[ ! -e "$t/root/\$name/.dies" ]] || touch "$t/root/\$name/.off" ;;
+esac
+S
+for c in fstrim journalctl apt-get; do printf '#!/bin/sh\n' >"$t/bin/$c"; done
+# "late" and "killed": act while the listener is paused, which is when the script looks for children the second time.
+cat >"$t/bin/pgrep" <<S
+#!/bin/bash
+if [[ "\$1" == -P && "\$(ps -o stat= -p "\$2")" == T* ]]; then
+  echo paused >>"$t/paused"
+  case "\$(ps -o args= -p "\$2")" in
+    */late/*) echo child; exit 0 ;;
+    */killed/*) kill -TERM "\$PPID"; sleep 1 ;;
+  esac
+fi
+exec /usr/bin/pgrep "\$@"
+S
+chmod +x "$t"/bin/*
+
+runner() { # <name> [busy]
+  local d="$t/root/$1"
+  mkdir -p "$d"/{_work/{app,_tool,_temp},home/{.cache/x,.npm/_cacache/x,.config},_diag}; touch "$d/.runner" "$d/home/.config/keep"
+  if [[ "$1" == linked ]]; then ln -s "$t/outside" "$d/home/.bun"; else mkdir -p "$d/home/.bun"/{bin,install/cache/x}; fi
+  chown -R nobody "$d"
+  bash -c "exec -a '$d/bin/Runner.Listener run' sleep 300" &
+  [[ "${2:-}" != busy ]] || bash -c "exec -a '$d/bin/Runner.Worker spawn' sleep 300" &
+  disown -a
+}
+clean() { PATH="$t/bin:$PATH" RUNNER_ROOT="$t/root" RUNNER_MAINT_LOG="$t/log" RUNNER_SERVICE_USER=no-such-user bash "$script" clean "$@" >"$t/out" 2>&1; rc=$?; }
+full() { [[ -d "$t/root/$1/_work/app" && -d "$t/root/$1/home/.cache/x" ]]; }
+runs() { [[ "$(ps -o stat= -p "$(pgrep -f "^$t/root/$1/bin/Runner.Listener")")" == S* ]]; }
+fresh() { pkill -f "^$t/root/"; rm -rf "$t/root" "$t/paused"; mkdir -p "$t/root" "$t/outside/install/cache/keep"; }
+check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; bad=1; sed 's/^/      /' "$t/out"; fi; }
+
+fresh; runner idle; runner linked; runner late; runner off; touch "$t/root/off/.off"; runner busy busy; sleep 0.3
+clean --over 1000000; check under '[[ $rc == 0 ]] && full idle && ! [[ -e $t/paused ]]'
+clean --dry-run; check dry-run '[[ $rc == 0 ]] && full idle && ! [[ -e $t/paused ]]'
+clean --only idle; check only '[[ $rc == 0 ]] && ! full idle && full linked'
+clean
+r="$t/root/idle"
+check idle '[[ $rc == 0 && ! -e $r/_work/app && ! -e $r/_work/_temp && ! -e $r/home/.cache && ! -e $r/home/.npm/_cacache && ! -e $r/home/.bun/install/cache ]]'
+check kept '[[ -d $r/_work/_tool && -d $r/home/.bun/bin && -e $r/home/.config/keep && -e $r/.runner ]] && runs idle'
+check linked '[[ -d $t/outside/install/cache/keep && ! -e $t/root/linked/home/.cache ]] && runs linked'
+check busy 'full busy && runs busy && [[ $(wc -l <$t/paused) == 4 ]]'
+check late 'full late && runs late'
+check off 'full off'
+check trash '[[ -z "$(find $t/root -maxdepth 1 -name ".clean*")" ]]'
+fresh; runner dead; touch "$t/root/dead/.dies"; runner next; sleep 0.3
+clean; check dead '[[ $rc == 4 ]] && grep -q "NOT BACK: dead" $t/log && full next'
+fresh; runner killed; sleep 0.3
+clean; check killed '[[ $rc != 0 ]] && full killed && runs killed && [[ -z "$(find $t/root -maxdepth 1 -name ".clean*")" ]]'
+fresh; runner rooted; runner leftover busy; chown root "$t/root/rooted/home/.npm/_cacache"; mkdir -p "$t/root/.clean.abc/old/1"; sleep 0.3
+kill -STOP "$(pgrep -f "^$t/root/leftover/bin/Runner.Listener")"
+clean
+check rooted '[[ $rc == 5 ]] && grep -q "could not move: rooted/home/.npm/_cacache" $t/log && [[ ! -e $t/root/rooted/home/.cache ]] && runs rooted'
+check leftover '[[ ! -e $t/root/.clean.abc ]] && runs leftover && full leftover'
+exit "$bad"
