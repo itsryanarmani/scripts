@@ -211,16 +211,22 @@ Run `runner-host-maint.sh` on the host, as root:
 ./runner-host-maint.sh status                 # disk, busy jobs, runner folders with no service
 ./runner-host-maint.sh clean --dry-run        # list the work, delete nothing
 ./runner-host-maint.sh clean                  # do it
-./runner-host-maint.sh install-timer          # run "clean" every day at 04:15
+./runner-host-maint.sh clean --over 300       # do it only when / holds 300 GB or more
+./runner-host-maint.sh install-timer          # "clean" at 04:15, "clean --over 300" every 4 hours
 ```
 
-`clean` touches a runner only when its service is active and it has no job. It stops that
-runner's service, clears its `_work` folder (keeping `_tool` and `_actions`), and starts the
-service again. A busy runner is skipped and cleaned on the next run. A service you stopped
-on purpose stays stopped. When no job runs anywhere, it also clears the service account's
-package caches. It then trims the journal and the apt cache and runs `fstrim`. `--docker`
-also removes unused Docker images and stopped containers older than 24 hours. That is off by
-default, because Docker is shared by the whole host.
+`clean` touches a runner only when its service is active and it has no job. It pauses the
+listener of that runner, so no job can start, and looks for a job again. Then it moves away the
+`_work` folder (keeping `_tool`, `_actions` and `_update`) and the bun, npm and browser caches in
+the runner's own home folder (`<runner>/home`). It resumes the listener and deletes the moved
+folders. A stop would be simpler, but it can cancel a job that has just started. The next job
+downloads its packages again.
+
+A busy runner is skipped and cleaned on the next run. A service you stopped on purpose stays
+stopped. When no job runs anywhere, `clean` also clears the service account's package caches. It
+then trims the journal and the apt cache and runs `fstrim`. `--docker` also removes unused Docker
+images and stopped containers older than 24 hours. That is off by default, because Docker is
+shared by the whole host. `--only <runner>` cleans one runner, to try it first.
 
 A runner folder is a folder with a `.runner` or `config.sh` file. One with no service is
 listed as an orphan. `--prune-orphans` deletes it. `clean` refuses to run when it finds
@@ -229,8 +235,10 @@ runner look dead.
 
 `install-timer` installs a copy of the script and writes `RUNNER_ROOT` and
 `RUNNER_SERVICE_USER` into the unit. Run it again after you update the script. If a runner
-does not start again after its cleanup, the script logs `RESTART FAILED`, counts it in
-`restart_failed`, and exits with code 4, so the timer unit shows as failed.
+does not come back after its cleanup, the script logs `NOT BACK`, touches no other runner, and
+exits with code 4, so the timer unit shows as failed. Code 5 means that
+some folders did not move, for example because root owns them. The log names each one. `runner-host-maint.e2e.sh` checks all this
+against a fake fleet. It needs root on Linux.
 
 Check what an orphan is before you prune. The usual causes are a repository that was
 deleted or archived, a runner that was registered twice by mistake, and a **renamed GitHub

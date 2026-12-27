@@ -3,20 +3,23 @@
 # Run on the host itself, as root. Configure with RUNNER_ROOT (default /opt/actions-runner).
 #
 #   runner-host-maint.sh status            disk use, busy workers, dead runner folders
-#   runner-host-maint.sh clean [--dry-run] [--prune-orphans] [--docker]
-#   runner-host-maint.sh install-timer     daily systemd timer that runs "clean"
+#   runner-host-maint.sh clean [--dry-run] [--prune-orphans] [--docker] [--over GB] [--only RUNNER]
+#   runner-host-maint.sh install-timer     daily systemd timer that runs "clean", and one every
+#                                          4 hours that runs "clean --over 300"
 #
 # What "clean" does, in order of risk:
-#   1. For each runner folder whose service is active and has no running job: stop the
-#      service, delete the job checkouts in _work (keeps _tool and _actions), start the
-#      service again. A runner with a job is never touched. A service that was already
-#      stopped stays stopped.
+#   1. For each runner folder whose service is active and has no running job: pause the
+#      listener, move away the job checkouts in _work (keeps _tool, _actions and _update) and
+#      the package caches in its own home folder, when it has one (<runner>/home), resume the
+#      listener, then delete. A runner with a job is never touched, and one that was already
+#      stopped stays stopped. When a runner does not come back, "clean" stops there.
 #   2. Old _diag logs.
 #   3. Only when no job runs anywhere: the runner service account's package caches.
 #   4. With --docker: `docker system prune -af --filter until=24h`. That removes unused
 #      images, stopped containers, unused networks and build cache older than 24 hours.
 #      Docker is shared by the whole host, so this is off by default.
 #   5. Journal, apt cache, fstrim.
+# With --over GB, "clean" does nothing while the disk of / holds less than that.
 # A runner folder is a folder that holds .runner or config.sh. A runner folder with no
 # service is a dead registration. "clean" lists it. --prune-orphans deletes it.
 # "clean" refuses to run when it finds runner folders but no runner services at all, because
@@ -26,8 +29,9 @@ shopt -s nullglob
 
 ROOT="${RUNNER_ROOT:-/opt/actions-runner}"
 LOG="${RUNNER_MAINT_LOG:-/var/log/runner-host-maint.log}"
-KEEP_IN_WORK=(_tool _actions)
-DRY=0 PRUNE_ORPHANS=0 DOCKER=0
+KEEP_IN_WORK=(_tool _actions _update)
+HOME_CACHES=(.cache .npm/_cacache .bun/install/cache)
+DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG" 2>/dev/null; }
 used_mb() { df -m / | awk 'NR==2{print $3}'; }
@@ -71,37 +75,81 @@ cmd_status() {
   echo "orphans: $orphans"
 }
 
+# Return 0 cleaned, 1 left alone, 2 the runner did not come back.
+# The listener is paused, not stopped: a stop can cancel a job that has just started. While it is
+# paused it takes no job, and a job that it took a moment before starts after the resume. The pause
+# lasts only for the renames. The slow delete comes later.
 clean_runner() {
-  local d="$1" unit="$2" find_args=() k
-  if ! systemctl is-active --quiet "$unit"; then echo "inactive, left alone: $(basename "$d")"; return 1; fi
-  if busy_in "$d"; then echo "busy, skipped: $(basename "$d")"; return 1; fi
-  if ! run systemctl stop "$unit"; then echo "stop failed, skipped: $(basename "$d")"; return 1; fi
-  if ! ((DRY)) && busy_in "$d"; then
-    echo "got a job, skipped: $(basename "$d")"
-    if ! run systemctl start "$unit"; then
-      log "RESTART FAILED: $(basename "$d") ($unit) is down"
-      return 2
-    fi
-    return 1
-  fi
+  local d="$1" unit="$2" name listener user trash entry k find_args=() entries=()
+  name="$(basename "$d")"
+  if ! systemctl is-active --quiet "$unit"; then echo "inactive, left alone: $name"; return 1; fi
+  listener="$(pgrep -f "^$d/.*Runner\.Listener ")"
+  [[ "$listener" =~ ^[0-9]+$ ]] || { echo "no single listener, left alone: $name"; return 1; }
+  if busy "$d" "$listener"; then echo "busy, skipped: $name"; return 1; fi
   for k in "${KEEP_IN_WORK[@]}"; do find_args+=(! -name "$k"); done
-  if [[ -d "$d/_work" ]]; then
-    if ((DRY)); then echo "dry-run: would clear $d/_work ($(du -sh "$d/_work" 2>/dev/null | cut -f1))"
-    else find "$d/_work" -mindepth 1 -maxdepth 1 "${find_args[@]}" -exec rm -rf {} + 2>/dev/null; fi
+  if ((DRY)); then
+    mapfile -t entries < <(targets "$d" "${find_args[@]}")
+    echo "dry-run: $name ${#entries[@]} folders, $(cd "$d" && du -scm /dev/null "${entries[@]}" 2>/dev/null | tail -1 | cut -f1) MB"
+    return 0
   fi
-  ((DRY)) || find "$d/_diag" -type f -mtime +7 -delete 2>/dev/null
-  if ! run systemctl start "$unit"; then
-    log "RESTART FAILED: $(basename "$d") ($unit) is down"
-    return 2
+
+  # The folders belong to the user of the jobs, and a process of a job could swap one for a link.
+  # So that user moves them, and root deletes only below a folder of its own.
+  user="$(stat -c %U "$d/_work" 2>/dev/null || stat -c %U "$d")"
+  trash="$(mktemp -d "$ROOT/.clean.XXXXXX")" || return 1
+  PAUSED="$listener" TRASH="$trash"
+  chmod 711 "$trash" && install -d -o "$user" "$trash/old" || return 1
+  # A move to another disk is a slow copy, so it must not happen during the pause.
+  if [[ "$(stat -c %d "$d" "$d/_work" "$d/home" "$trash" 2>/dev/null | sort -u | wc -l)" != 1 ]]; then
+    PAUSED=''; rm -rf -- "${trash:?}"; TRASH=''
+    log "on another disk, skipped: $name"; return 1
   fi
+  if ! kill -STOP "$listener" || busy "$d" "$listener"; then
+    resume; rm -rf -- "${trash:?}"; TRASH=''
+    echo "got a job, skipped: $name"; return 1
+  fi
+  k=0
+  while read -r entry; do
+    k=$((k + 1)); runuser -u "$user" -- mv -T -- "$d/$entry" "$trash/old/$k" 2>/dev/null ||
+      { log "could not move: $name/$entry"; UNMOVED=$((UNMOVED + 1)); }
+  done < <(targets "$d" "${find_args[@]}")
+  resume
+  sleep 1
+  if ! systemctl is-active --quiet "$unit" || [[ "$(ps -o stat= -p "$listener")" != [SR]* ]]; then
+    log "NOT BACK: $name ($unit) after its cleanup"; return 2
+  fi
+  chmod 700 "$trash"; rm -rf --one-file-system -- "${trash:?}"; TRASH=''
+  find "$d/_diag" -type f -mtime +7 -delete 2>/dev/null
+  return 0
+}
+
+# A job runs, or the listener has a child that will become one.
+busy() { busy_in "$1" || pgrep -P "$2" >/dev/null 2>&1; }
+resume() { [[ -z "$PAUSED" ]] || kill -CONT "$PAUSED" 2>/dev/null; PAUSED=''; }
+# What to clear, relative to the runner folder: a fixed list of caches, and _work but for the kept names.
+targets() {
+  local d="$1" k; shift
+  [[ -L "$d/_work" || ! -d "$d/_work" ]] || find "$d/_work" -mindepth 1 -maxdepth 1 "$@" -printf '_work/%f\n'
+  for k in "${HOME_CACHES[@]}"; do
+    [[ -d "$d/home/$k" && "$(real "$d/home/$k")" == "$d/home/$k" ]] && echo "home/$k"
+  done
   return 0
 }
 
 cmd_clean() {
+  local d
   exec 9>/var/lock/runner-host-maint.lock
   flock -n 9 || { echo "another run is active"; exit 0; }
+  # A cleaner that was killed can leave these two behind.
+  if ! ((DRY)); then
+    for d in $(pgrep -f "^$ROOT/.*Runner\.Listener "); do [[ "$(ps -o stat= -p "$d")" != T* ]] || kill -CONT "$d"; done
+    rm -rf --one-file-system -- "$ROOT"/.clean.*
+  fi
+  if (($(used_mb) < OVER * 1024)); then echo "/ uses $(used_mb) MB, under the limit of $OVER GB: nothing to do"; exit 0; fi
+  trap 'resume; [[ -z "$TRASH" ]] || rm -rf --one-file-system -- "$TRASH"' EXIT
+  trap 'exit 143' INT TERM HUP
   build_map
-  local dirs=() d before after cleaned=0 skipped=0 failed=0 orphans=() rc
+  local dirs=() before after cleaned=0 skipped=0 failed=0 orphans=() rc
   while read -r d; do [[ -n "$d" ]] && dirs+=("$d"); done < <(runner_dirs)
   if ((${#dirs[@]} > 0 && UNIT_COUNT == 0)); then
     echo "refusing: found ${#dirs[@]} runner folders and no runner services (is systemd up?)" >&2
@@ -109,11 +157,12 @@ cmd_clean() {
   fi
   before="$(used_mb)"
   for d in "${dirs[@]}"; do
+    [[ -z "$ONLY" || "$(basename "$d")" == "$ONLY" ]] || continue
     if [[ -z "${UNIT_FOR[$d]:-}" ]]; then orphans+=("$d"); continue; fi
     clean_runner "$d" "${UNIT_FOR[$d]}"; rc=$?
     case "$rc" in
       0) cleaned=$((cleaned + 1)) ;;
-      2) failed=$((failed + 1)) ;;
+      2) failed=1; break ;; # Do not touch another runner.
       *) skipped=$((skipped + 1)) ;;
     esac
   done
@@ -124,9 +173,9 @@ cmd_clean() {
     else echo "orphan kept: $(basename "$d") (use --prune-orphans, and it must have no live listener)"; fi
   done
   # Package caches of the runner service account. A job may be using them, so skip
-  # this step while any job runs. A service with its own HOME is not covered here.
+  # this step while any job runs. clean_runner covers a service with its own HOME.
   local h="/home/${RUNNER_SERVICE_USER:-actions}"
-  if [[ -d "$h" ]]; then
+  if [[ -d "$h" && -z "$ONLY" ]]; then
     if any_busy; then echo "jobs running, caches kept"
     else run rm -rf "$h/.cache" "$h/.npm/_cacache" "$h/.bun/install/cache"; fi
   fi
@@ -137,8 +186,9 @@ cmd_clean() {
   run apt-get clean
   run fstrim / >/dev/null 2>&1
   after="$(used_mb)"
-  log "clean dry=$DRY cleaned=$cleaned skipped=$skipped restart_failed=$failed orphans=${#orphans[@]} freed_mb=$((before - after)) used_mb=$after"
+  log "clean dry=$DRY cleaned=$cleaned skipped=$skipped not_back=$failed not_moved=$UNMOVED orphans=${#orphans[@]} freed_mb=$((before - after)) used_mb=$after"
   ((failed == 0)) || exit 4
+  ((UNMOVED == 0)) || exit 5
 }
 
 cmd_install_timer() {
@@ -164,29 +214,43 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
+  sed 's/^Description=.*/Description=Clean idle GitHub Actions runners when the disk is over its limit/; s/ clean$/ clean --over 300/' \
+    /etc/systemd/system/runner-host-maint.service >/etc/systemd/system/runner-host-limit.service
+  cat >/etc/systemd/system/runner-host-limit.timer <<'UNIT'
+[Unit]
+Description=Runner host cleanup when the disk is over its limit
+[Timer]
+OnCalendar=*-*-* 00/4:45:00
+[Install]
+WantedBy=timers.target
+UNIT
   systemctl daemon-reload
-  systemctl enable --now runner-host-maint.timer
-  systemctl list-timers runner-host-maint.timer --no-pager
+  systemctl enable --now runner-host-maint.timer runner-host-limit.timer
+  systemctl list-timers 'runner-host-*' --no-pager
   echo "Installed a copy at /usr/local/bin/runner-host-maint. Re-run install-timer after you update this script."
 }
 
 main() {
   local sub="${1:-status}"; shift || true
-  local a
-  for a in "$@"; do
-    case "$a" in
+  while (($#)); do
+    case "$1" in
       --dry-run) DRY=1 ;;
+      --over)
+        [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "--over needs a number of GB" >&2; exit 2; }
+        OVER="$2"; shift ;;
+      --only) ONLY="${2:?--only needs the name of a runner folder}"; shift ;;
       --prune-orphans) PRUNE_ORPHANS=1 ;;
       --docker) DOCKER=1 ;;
-      *) echo "unknown option: $a" >&2; exit 2 ;;
+      *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
+    shift
   done
   [[ -d "$ROOT" ]] || { echo "RUNNER_ROOT not found: $ROOT" >&2; exit 2; }
   case "$sub" in
     status) cmd_status ;;
     clean) cmd_clean ;;
     install-timer) cmd_install_timer ;;
-    *) echo "usage: $0 status | clean [--dry-run] [--prune-orphans] [--docker] | install-timer" >&2; exit 2 ;;
+    *) echo "usage: $0 status | clean [--dry-run] [--prune-orphans] [--docker] [--over GB] [--only RUNNER] | install-timer" >&2; exit 2 ;;
   esac
 }
 main "$@"
