@@ -140,12 +140,14 @@ cmd_clean() {
   local d
   exec 9>/var/lock/runner-host-maint.lock
   flock -n 9 || { echo "another run is active"; exit 0; }
+  # A cleaner that was killed can leave these two behind.
+  if ! ((DRY)); then
+    for d in $(pgrep -f "^$ROOT/.*Runner\.Listener "); do [[ "$(ps -o stat= -p "$d")" != T* ]] || kill -CONT "$d"; done
+    rm -rf --one-file-system -- "$ROOT"/.clean.*
+  fi
   if (($(used_mb) < OVER * 1024)); then echo "/ uses $(used_mb) MB, under the limit of $OVER GB: nothing to do"; exit 0; fi
   trap 'resume; [[ -z "$TRASH" ]] || rm -rf --one-file-system -- "$TRASH"' EXIT
   trap 'exit 143' INT TERM HUP
-  # A cleaner that was killed can leave these two behind.
-  rm -rf --one-file-system -- "$ROOT"/.clean.*
-  for d in $(pgrep -f "^$ROOT/.*Runner\.Listener "); do [[ "$(ps -o stat= -p "$d")" != T* ]] || kill -CONT "$d"; done
   build_map
   local dirs=() before after cleaned=0 skipped=0 failed=0 orphans=() rc
   while read -r d; do [[ -n "$d" ]] && dirs+=("$d"); done < <(runner_dirs)

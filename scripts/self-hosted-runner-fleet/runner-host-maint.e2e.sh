@@ -10,7 +10,8 @@
 #   dead       the service is down after the clean      exit 4, the runner after it keeps its files
 #   killed     the cleaner dies during the pause        the listener runs again
 #   rooted     root owns one of the caches             exit 5, and the log names that folder
-#   leftover   an earlier cleaner was killed hard       its trash goes, its paused listener runs again
+#   leftover   an earlier cleaner was killed hard       its trash goes, its paused listener runs again,
+#                                                       also under the --over limit, but not in a dry run
 #   under      the disk is under the --over limit       nothing goes
 set -uo pipefail
 [[ "$(id -u)" == 0 && "$(uname)" == Linux ]] || { echo "needs root on Linux" >&2; exit 2; }
@@ -78,7 +79,9 @@ fresh; runner killed; sleep 0.3
 clean; check killed '[[ $rc != 0 ]] && full killed && runs killed && [[ -z "$(find $t/root -maxdepth 1 -name ".clean*")" ]]'
 fresh; runner rooted; runner leftover busy; chown root "$t/root/rooted/home/.npm/_cacache"; mkdir -p "$t/root/.clean.abc/old/1"; sleep 0.3
 kill -STOP "$(pgrep -f "^$t/root/leftover/bin/Runner.Listener")"
+clean --dry-run; check leftover-dry-run '[[ -e $t/root/.clean.abc ]] && ! runs leftover'
+clean --over 1000000; check leftover-under '[[ ! -e $t/root/.clean.abc ]] && runs leftover && full rooted'
 clean
 check rooted '[[ $rc == 5 ]] && grep -q "could not move: rooted/home/.npm/_cacache" $t/log && [[ ! -e $t/root/rooted/home/.cache ]] && runs rooted'
-check leftover '[[ ! -e $t/root/.clean.abc ]] && runs leftover && full leftover'
+check leftover 'runs leftover && full leftover'
 exit "$bad"
