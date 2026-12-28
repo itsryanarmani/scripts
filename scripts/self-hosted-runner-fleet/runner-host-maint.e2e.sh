@@ -32,6 +32,7 @@
 #   store-job  a job starts while the store is deleted  the job can write, and its files stay
 #   store-late a job starts during the pause            its store stays whole
 #   store-used a process still uses a store             its store stays whole
+#   store-runs a program runs from a store             its store stays whole
 #   store-rest the next run also misses the target      the new store stays
 #   store-enough, store-daily  the target is reached, or no --down-to    no store goes
 #   store-drain  a drain starts during this step       no other store goes, and the log says so
@@ -197,7 +198,7 @@ clean; check stuck '[[ $rc == 5 ]] && [[ -d $t/root/stuck/home/.cache/x ]] && ru
 store() { mkdir -p "$t/root/$1/bun-cache"; head -c "$2M" /dev/zero >"$t/root/$1/bun-cache/pkg"; chown -R nobody: "$t/root/$1"; }
 whole() { [[ -s "$t/root/$1/bun-cache/pkg" ]]; }
 fresh; rm -rf "$t/state"; runner few; fill few 2; for x in few late held; do [[ $x == few ]] || runner $x; store $x 6; done; runner hot busy; fill hot 100
-(cd "$t/root/held/bun-cache" && exec sleep 300) & disown -a; touch "$t/scale"; sleep 0.3
+(cd "$t/root/held/bun-cache" && exec -a "$t/root/held/user" sleep 300) & disown -a; touch "$t/scale"; sleep 0.3
 clean; check store-daily '[[ $rc == 0 ]] && whole few && ! full few && tail -1 $t/log | grep -q "stores=none"'
 fill few 20; clean --over 130 --down-to 125; check store-enough '[[ $rc == 0 ]] && whole few && ! full few'
 clean --dry-run --over 90 --down-to 75; check store-dry-run 'whole few && [[ ! -e $t/state/few ]] && tail -1 $t/log | grep -q "stores=[a-z,]*few"'
@@ -215,10 +216,12 @@ check store-late 'whole late && runs late'
 check store-used 'whole held && grep -q "store in use, skipped: held" $t/out'
 store few 6; clean --over 90 --down-to 75; check store-rest '[[ $rc == 0 ]] && whole few && tail -1 $t/log | grep -q "stores=none"'
 fresh; rm -rf "$t/state"; for x in zapped next; do runner $x; rm -r "$t/root/$x"/{_work/{app,_temp},home}; store $x 6; done; runner hot busy; fill hot 100; sleep 0.3
-clean --over 90 --down-to 75; check store-dead '[[ $rc == 4 ]] && whole next && ! tail -1 $t/log | grep -q "not reachable"'
+clean --over 90 --down-to 75; check store-dead '[[ $rc == 4 && -e $t/state/zapped ]] && whole next && ! tail -1 $t/log | grep -q "not reachable"'
 only_stores() { fresh; rm -rf "$t/state"; for x in "$@"; do runner $x; rm -r "$t/root/$x"/{_work/{app,_temp},home}; store $x 6; done; runner hot busy; fill hot 100; sleep 0.3; }
 only_stores begin after; clean --over 90 --down-to 75; rm -f "$t/drain"
 check store-drain '[[ $rc == 0 ]] && ! whole begin && whole after && grep -q "a drain started" $t/out && ! tail -1 $t/log | grep -q "not reachable"'
+only_stores runs; cp /usr/bin/sleep "$t/root/runs/bun-cache/tool"; "$t/root/runs/bun-cache/tool" 300 & disown -a; sleep 0.2
+clean --over 90 --down-to 75; check store-runs '[[ $rc == 0 ]] && whole runs && grep -q "store in use, skipped: runs" $t/out'
 cp "$t/bin/fstrim" "$t/fstrim"; echo "touch $t/drain" >>"$t/bin/fstrim"
 only_stores one; clean --over 90 --down-to 75; rm -f "$t/drain"; mv "$t/fstrim" "$t/bin/fstrim"
 check store-drain-first 'whole one && ! tail -1 $t/log | grep -q "not reachable"'
@@ -227,7 +230,7 @@ check store-drain-last '! whole begin && ! tail -1 $t/log | grep -q "not reachab
 only_stores few; chmod 2775 "$t/root/few/bun-cache"
 printf '#!/bin/sh\nexit 1\n' >"$t/bin/perl"; chmod +x "$t/bin/perl"; clean --over 90 --down-to 75; rm "$t/bin/perl"
 check store-swap '[[ $rc == 5 ]] && whole few && grep -q "could not move: few/bun-cache" $t/log'
-clean --over 90 --down-to 75; check store-mode '! whole few && [[ "$(stat -c %U:%G:%a $t/root/few/bun-cache)" == nobody:nogroup:2775 ]]'
+clean --over 90 --down-to 75; check store-mode '! whole few && [[ "$(stat -c %U:%G:%a $t/root/few/bun-cache)" == "nobody:$(id -gn nobody):2775" ]]'
 only_stores few; mkdir -m 700 "$t/prize"
 runuser -u nobody -- perl -e 'while (1) { for (glob "$ARGV[0]/.clean.*") { symlink $ARGV[1], "$_/old/$ARGV[2]" } }' "$t/root" "$t/prize" "${LINK:-1}" & disown -a
 for x in 1 2 3 4 5 6; do rm -rf "$t/state"; store few 6; clean --over 90 --down-to 75; done; pkill -f "^perl -e while"

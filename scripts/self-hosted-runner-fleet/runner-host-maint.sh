@@ -106,7 +106,6 @@ clean_runner() {
   listener="$(pgrep -f "^$d/.*Runner\.Listener ")"
   [[ "$listener" =~ ^[0-9]+$ ]] || { echo "no single listener, left alone: $name"; return 1; }
   if busy "$d" "$listener"; then echo "busy, skipped: $name"; return 1; fi
-  if ((STORES)) && in_use "$d/bun-cache"; then echo "store in use, skipped: $name"; return 1; fi
   for k in "${KEEP_IN_WORK[@]}"; do find_args+=(! -name "$k"); done
   mapfile -t entries < <(targets "$d" "${find_args[@]}")
   ((${#entries[@]} > 0)) || { ((DRY)) || old_logs "$d"; echo "nothing to clear: $name"; return 1; }
@@ -132,9 +131,13 @@ clean_runner() {
     PAUSED=''; rm -rf -- "${trash:?}"; TRASH=''
     log "on another disk, skipped: $name"; return 1
   fi
-  if ! kill -STOP "$listener" || busy "$d" "$listener"; then
+  if ! kill -STOP "$listener" || ! stopped "$listener" || busy "$d" "$listener"; then
     resume; rm -rf -- "${trash:?}"; TRASH=''
     echo "got a job, skipped: $name"; return 1
+  fi
+  if ((STORES)) && in_use "$d/bun-cache"; then
+    resume; rm -rf -- "${trash:?}"; TRASH=''
+    echo "store in use, skipped: $name"; return 1
   fi
   k=0 moved=0
   while read -r entry; do
@@ -142,6 +145,7 @@ clean_runner() {
       moved=$((moved + 1)) || { log "could not move: $name/$entry"; UNMOVED=$((UNMOVED + 1)); }
   done < <(targets "$d" "${find_args[@]}")
   resume
+  ((!STORES || moved == 0)) || rest "$name" # At once, so that a run that stops here does not lose it.
   sleep 1
   if ! systemctl is-active --quiet "$unit" || [[ "$(ps -o stat= -p "$listener")" != [SR]* ]]; then
     log "NOT BACK: $name ($unit) after its cleanup"; return 2
@@ -161,13 +165,15 @@ clean_runner() {
 busy() { busy_in "$1" || pgrep -P "$2" >/dev/null 2>&1; }
 # Only for a runner that is idle, and after a clean only when it is back.
 old_logs() { find "$1/_diag" -type f -mtime +7 -delete 2>/dev/null; }
-in_use() { [[ -n "$(find /proc/[0-9]*/{cwd,fd} -maxdepth 1 \( -lname "$1" -o -lname "$1/*" \) -print -quit 2>/dev/null)" ]]; }
+in_use() { [[ -n "$(find /proc/[0-9]*/{cwd,exe,fd,map_files} -maxdepth 1 \( -lname "$1" -o -lname "$1/*" \) -print -quit 2>/dev/null)" ]]; }
 # Other paths link to a store, so it must never be missing. It changes places with the empty folder in one
 # step (renameat2 with RENAME_EXCHANGE). This mv has no option for that.
 move() {
   if ((!STORES)); then runuser -u "$1" -- mv -T -- "$2" "$3"; return; fi
   runuser -u "$1" -- perl -e 'exit(syscall(`uname -m` =~ /x86_64/ ? 316 : 276, -100, $ARGV[0], -100, $ARGV[1], 2) ? 1 : 0)' "$2" "$3"
 }
+# The signal needs a moment. Before that, the listener could still take a job after the look at its children.
+stopped() { local i; for i in {1..40}; do [[ "$(ps -o stat= -p "$1")" != T* ]] || return 0; sleep 0.05; done; return 1; }
 resume() { [[ -z "$PAUSED" ]] || kill -CONT "$PAUSED" 2>/dev/null; PAUSED=''; }
 # What to clear, relative to the runner folder: with STORES only the Bun store, else a fixed list of caches, and _work but for the kept names.
 targets() {
@@ -218,7 +224,7 @@ clean_host() {
 }
 
 # Sets the variable of cmd_clean, so that the end of the run knows it too.
-drain_now() { draining && { drain=1; log "a drain started: this run stops here"; }; }
+drain_now() { draining || return 1; drain=1; log "a drain started: this run stops here"; return 0; }
 
 cmd_clean() {
   local d
@@ -270,7 +276,6 @@ cmd_clean() {
     case "$rc" in 0) stores+=("$(basename "$d")") ;; 2) failed=1 ;; esac
     if drain_now; then break; fi
   done
-  ((DRY || ${#stores[@]} == 0)) || rest "${stores[@]}"
   after="$(used_mb)"
   # Count what this run cleared. The change in used space also holds what the jobs wrote.
   # A runner with a folder that cannot move rests too: a person must fix it, and an early retry
