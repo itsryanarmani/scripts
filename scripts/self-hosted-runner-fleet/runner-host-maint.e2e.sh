@@ -220,8 +220,8 @@ only_stores() { fresh; rm -rf "$t/state"; for x in "$@"; do runner $x; rm -r "$t
 only_stores begin after; clean --over 90 --down-to 75; rm -f "$t/drain"
 check store-drain '[[ $rc == 0 ]] && ! whole begin && whole after && grep -q "a drain started" $t/out && ! tail -1 $t/log | grep -q "not reachable"'
 cp "$t/bin/fstrim" "$t/fstrim"; echo "touch $t/drain" >>"$t/bin/fstrim"
-only_stores few; clean --over 90 --down-to 75; rm -f "$t/drain"; mv "$t/fstrim" "$t/bin/fstrim"
-check store-drain-first 'whole few && ! tail -1 $t/log | grep -q "not reachable"'
+only_stores one; clean --over 90 --down-to 75; rm -f "$t/drain"; mv "$t/fstrim" "$t/bin/fstrim"
+check store-drain-first 'whole one && ! tail -1 $t/log | grep -q "not reachable"'
 only_stores begin; store begin 2; clean --over 90 --down-to 75; rm -f "$t/drain"
 check store-drain-last '! whole begin && ! tail -1 $t/log | grep -q "not reachable"'
 only_stores few; chmod 2775 "$t/root/few/bun-cache"
