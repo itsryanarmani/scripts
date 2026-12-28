@@ -211,8 +211,8 @@ Run `runner-host-maint.sh` on the host, as root:
 ./runner-host-maint.sh status                 # disk, busy jobs, runner folders with no service
 ./runner-host-maint.sh clean --dry-run        # list the work, delete nothing
 ./runner-host-maint.sh clean                  # do it
-./runner-host-maint.sh clean --over 300       # do it only when / holds 300 GB or more
-./runner-host-maint.sh clean --over 300 --down-to 270   # largest idle runners first, stop below 270 GB
+./runner-host-maint.sh clean --over 340       # do it only when / holds 340 GB or more
+./runner-host-maint.sh clean --over 340 --down-to 310   # largest idle runners first, stop below 310 GB
 ./runner-host-maint.sh install-timer          # "clean" at 04:15, the line above every 30 minutes
 ```
 
@@ -235,6 +235,11 @@ runs at a time. None starts while a drain renews `/run/dell-drain`, and a runnin
 its next check. Each run writes one line to
 `/var/log/runner-host-maint.log`: used space before and after, the free space of the Windows disk,
 and the cleaned runners. Each name there is one cold start. A run that does nothing logs the reason.
+
+A run with `--down-to` that clears less than 5 GB in the runner folders and misses its target writes "target not reachable"
+in that line. The rest of the disk is then in busy runners or outside the lists of `clean`. The runners that it cleaned
+rest for 6 hours, so their jobs do not start with empty caches every 30 minutes. A plain `clean`
+ignores the rest. A folder that could not move or go gives a log line and exit code 5. `HOST DISK LOW` means that the Windows disk has less than 80 GB free.
 
 A runner folder is a folder with a `.runner` or `config.sh` file. One with no service is
 listed as an orphan. `--prune-orphans` deletes it. `clean` refuses to run when it finds

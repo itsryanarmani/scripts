@@ -22,6 +22,13 @@
 #   again      the runner was cleaned before            it is not paused and not in the log line
 #   unknown    folders that are not on the lists        they stay, in a runner folder and beside it
 #   stuck      root owns the folders of all its caches    exit 5, the runner is not in the log line
+#   rest       a run clears 2 and misses the target    the log says so, and the runner rests for 6 hours,
+#                                                       but not in a plain clean
+#   rest-dead  such a run stops at a dead runner        nothing rests
+#   rest-unmoved  such a run could not move a folder    exit 5, and the cleaned runners rest
+#   rest-undeleted  a delete ends with an error         exit 5, and only what is gone counts
+#   gain       a run clears 20 and misses the target    the runner does not rest
+#   host-low   the Windows disk has little space        the log line says so
 #   options    --down-to without a higher --over        exit 2, nothing goes
 set -uo pipefail
 [[ "$(id -u)" == 0 && "$(uname)" == Linux ]] || { echo "needs root on Linux" >&2; exit 2; }
@@ -40,6 +47,8 @@ case "\$1" in
     [[ ! -e "$t/root/\$name/.dies" ]] || touch "$t/root/\$name/.off" ;;
 esac
 S
+# "host-low": the file "c" holds the free MB of a Windows disk.
+printf '#!/bin/sh\n[ -e %s ]\n' "$t/c" >"$t/bin/mountpoint"
 for c in fstrim journalctl apt-get; do printf '#!/bin/sh\necho %s >>%s\n' "$c" "$t/host" >"$t/bin/$c"; done
 # "late" and "killed": act while the listener is paused, which is when the script looks for children the second time.
 cat >"$t/bin/pgrep" <<S
@@ -57,6 +66,7 @@ S
 # "down-to": each MB below the fake fleet counts as 1 GB on the disk.
 cat >"$t/bin/df" <<S
 #!/bin/bash
+if [[ "\$*" == "-m $t/no-disk" ]]; then printf 'head\\nfake 0 0 %s\\n' "\$(cat "$t/c")"; exit; fi
 [[ -e "$t/scale" && "\$*" == "-m /" ]] || exec /usr/bin/df "\$@"
 printf 'head\\nfake 0 %s 0\\n' "\$((\$(/usr/bin/du -sm "$t/root" | cut -f1) * 1024))"
 S
@@ -75,7 +85,7 @@ runner() { # <name> [busy]
   [[ "${2:-}" != busy ]] || bash -c "exec -a '$d/bin/Runner.Worker spawn' sleep 300" &
   disown -a
 }
-clean() { PATH="$t/bin:$PATH" RUNNER_ROOT="$t/root" RUNNER_MAINT_LOG="$t/log" RUNNER_SERVICE_USER=no-such-user RUNNER_DRAIN_MARK="$t/drain" RUNNER_HOST_DISK="$t/no-disk" bash "$script" clean "$@" >"$t/out" 2>&1; rc=$?; }
+clean() { PATH="$t/bin:$PATH" RUNNER_ROOT="$t/root" RUNNER_MAINT_LOG="$t/log" RUNNER_SERVICE_USER=no-such-user RUNNER_DRAIN_MARK="$t/drain" RUNNER_HOST_DISK="$t/no-disk" RUNNER_MAINT_STATE="$t/state" bash "$script" clean "$@" >"$t/out" 2>&1; rc=$?; }
 full() { [[ -d "$t/root/$1/_work/app" && -d "$t/root/$1/home/.cache/x" ]]; }
 runs() { [[ "$(ps -o stat= -p "$(pgrep -f "^$t/root/$1/bin/Runner.Listener")")" == S* ]]; }
 fresh() { pkill -f "^$t/root/"; rm -rf "$t/root" "$t/paused"; mkdir -p "$t/root" "$t/outside/install/cache/keep"; }
@@ -138,6 +148,34 @@ field() { tail -1 "$t/log" | sed -E "s/.* $1=([0-9]+).*/\1/"; }
 small="$(PATH="$t/bin:$PATH" df -m / | awk 'NR==2{print $3}')"
 check log '[[ $(grep -c "runners=large$" $t/log) == 2 && $(field before_mb) == "$big" && $(field used_mb) == "$small" && $(field freed_mb) == $((big - small)) ]]'
 clean --over 90 --down-to 75; check down-to-again '[[ $rc == 0 ]] && full mid && tail -1 $t/log | grep -qE "under the limit.* before_mb=[0-9]+ used_mb=[0-9]+ runners=none$"'
+rm -f "$t/scale"
+
+fill() { mkdir -p "$t/root/$1"/{_work/app,home/.cache/x}; head -c "$2M" /dev/zero >"$t/root/$1/_work/app/data"; chown -R nobody "$t/root/$1"; }
+fresh; runner few; fill few 2; runner hot busy; fill hot 100; touch "$t/scale"; sleep 0.3
+clean --over 90 --down-to 75; check rest-first '[[ $rc == 0 ]] && ! full few && tail -1 $t/log | grep -qE "resting=0 .* target not reachable runners=few$"'
+fill few 2; n=$(wc -l <"$t/paused"); clean --over 90 --down-to 75
+check rest '[[ $rc == 0 && $(wc -l <$t/paused) == "$n" ]] && full few && tail -1 $t/log | grep -qE "resting=1 .* target not reachable runners=none$"'
+touch -d '361 minutes ago' "$t/state/few"; clean --over 90 --down-to 75; check rest-over '! full few'
+fill few 2; clean; check rest-plain '[[ $rc == 0 ]] && ! full few && tail -1 $t/log | grep -q "runners=few$" && ! tail -1 $t/log | grep -q "not reachable"'
+rm -r "$t/state"; fill few 20; clean --over 90 --down-to 75
+check gain '! full few && [[ ! -e $t/state/few ]] && ! tail -1 $t/log | grep -q "not reachable"'
+echo 81919 >"$t/c"; clean --over 900; check host-low 'tail -1 $t/log | grep -q "host_free_mb=81919 HOST DISK LOW runners=none$"'
+echo 81920 >"$t/c"; clean --over 900; check host-ok 'tail -1 $t/log | grep -q "host_free_mb=81920 runners=none$"'
+rm -f "$t/c"
+fresh; runner few; fill few 2; runner dead; fill dead 1; touch "$t/root/dead/.dies"; runner hot busy; fill hot 100; sleep 0.3
+clean --over 90 --down-to 75
+check rest-dead '[[ $rc == 4 && ! -e $t/state/few ]] && ! full few && ! tail -1 $t/log | grep -q "not reachable"'
+
+fresh; runner few; fill few 2; chown root "$t/root/few/home/.npm/_cacache"; runner hot busy; fill hot 100; touch "$t/scale"; sleep 0.3
+clean --over 90 --down-to 75; check rest-unmoved '[[ $rc == 5 && -e $t/state/few ]] && ! full few'
+chown -R nobody "$t/root/few"; rm -r "$t/state"; fill few 20; head -c 6M /dev/zero >"$t/root/few/_work/app/goes"
+cat >"$t/bin/rm" <<'S'
+#!/bin/bash
+[[ "$*" == *--one-file-system*/.clean.* && -d "${*: -1}/old" ]] || exec /usr/bin/rm "$@"
+find "${*: -1}" -name goes -delete; exit 1
+S
+chmod +x "$t/bin/rm"; clean --over 90 --down-to 75; rm "$t/bin/rm"; m="$(field cleared_mb)"
+check rest-undeleted '((rc == 5 && m >= 6144 && m < 10240)) && grep -q "could not delete all: few" $t/log'
 rm -f "$t/scale"
 fresh; runner stuck; rm -r "$t/root/stuck/_work"/{app,_temp}; chown root "$t/root/stuck/home"{,/.bun/install,/.npm}; sleep 0.3
 clean; check stuck '[[ $rc == 5 ]] && [[ -d $t/root/stuck/home/.cache/x ]] && runs stuck && tail -1 $t/log | grep -q "cleaned=0 .* runners=none$"'

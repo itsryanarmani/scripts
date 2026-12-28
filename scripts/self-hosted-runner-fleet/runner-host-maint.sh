@@ -6,7 +6,7 @@
 #   runner-host-maint.sh clean [--dry-run] [--prune-orphans] [--docker] [--over GB [--down-to GB]]
 #                              [--only RUNNER]
 #   runner-host-maint.sh install-timer     daily systemd timer that runs "clean", and one every
-#                                          30 minutes that runs "clean --over 300 --down-to 270"
+#                                          30 minutes that runs "clean --over 340 --down-to 310"
 #
 # What "clean" does, in order of risk:
 #   1. For each runner folder whose service is active and has no running job: pause the
@@ -22,6 +22,8 @@
 #   5. Journal, apt cache, fstrim.
 # With --over GB, "clean" does nothing while the disk of / holds less than that. With --down-to GB
 # it starts with the idle runner that holds the most and stops when / holds less than that.
+# When such a run clears less than 5 GB in the runner folders and misses the target, its log line says "target not
+# reachable", and the next runs with --down-to leave the runners that it cleaned alone for 6 hours.
 # While a drain of the host runs, "clean" does nothing. A drain renews the file /run/dell-drain
 # each minute, so a file older than 20 minutes is left over.
 # Each run writes one line to the log: used space before and after, and the cleaned runners.
@@ -35,17 +37,20 @@ shopt -s nullglob
 ROOT="${RUNNER_ROOT:-/opt/actions-runner}"
 LOG="${RUNNER_MAINT_LOG:-/var/log/runner-host-maint.log}"
 DRAIN_MARK="${RUNNER_DRAIN_MARK:-/run/dell-drain}"
+STATE="${RUNNER_MAINT_STATE:-/var/lib/runner-host-maint}" # One empty file for each runner that rests.
 HOST_DISK="${RUNNER_HOST_DISK:-/mnt/c}" # On WSL2: the Windows disk that holds the virtual disk file.
 KEEP_IN_WORK=(_tool _actions _update)
 HOME_CACHES=(.cache .npm/_cacache .bun/install/cache)
-DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 DOWN_TO=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0 DRY_MB=0
+DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 DOWN_TO=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0 DRY_MB=0 CLEARED_MB=0
+REST_MIN=360 MIN_GAIN_MB=5120 HOST_LOW_MB=81920
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG" 2>/dev/null; }
 used_mb() { df -m / | awk 'NR==2{print $3}'; }
-host_free() { mountpoint -q "$HOST_DISK" 2>/dev/null && df -m "$HOST_DISK" | awk 'NR==2{print " host_free_mb="$4}'; }
+host_free() { mountpoint -q "$HOST_DISK" 2>/dev/null && df -m "$HOST_DISK" | awk -v low="$HOST_LOW_MB" 'NR==2{print " host_free_mb="$4 ($4 < low ? " HOST DISK LOW" : "")}'; }
 draining() { [[ -n "$(find "$DRAIN_MARK" -mmin -20 2>/dev/null)" ]]; }
 # A dry run deletes nothing, so it counts what it would have deleted.
 low_enough() { ((DOWN_TO > 0 && $(used_mb) - DRY_MB < DOWN_TO * 1024)); }
+rests() { ((DOWN_TO > 0)) && [[ -n "$(find "$STATE/$(basename "$1")" -mmin "-$REST_MIN" 2>/dev/null)" ]]; }
 nothing_to_do() { local mb; mb="$(used_mb)"; log "clean: $1, nothing to do. before_mb=$mb used_mb=$mb$(host_free) runners=none"; exit 0; }
 real() { readlink -f -- "$1" 2>/dev/null || printf '%s' "$1"; }
 is_runner_dir() { [[ -f "$1/.runner" || -f "$1/config.sh" ]]; }
@@ -132,7 +137,12 @@ clean_runner() {
   if ! systemctl is-active --quiet "$unit" || [[ "$(ps -o stat= -p "$listener")" != [SR]* ]]; then
     log "NOT BACK: $name ($unit) after its cleanup"; return 2
   fi
-  chmod 700 "$trash"; rm -rf --one-file-system -- "${trash:?}"; TRASH=''
+  chmod 700 "$trash"; k="$(du -sm "$trash" | cut -f1)"
+  if ! rm -rf --one-file-system -- "${trash:?}"; then
+    log "could not delete all: $name"; UNMOVED=$((UNMOVED + 1))
+    k=$((${k:-0} - $(du -sm "$trash" 2>/dev/null | cut -f1)))
+  fi
+  CLEARED_MB=$((CLEARED_MB + ${k:-0})); TRASH=''
   old_logs "$d"
   ((moved > 0)) || return 1
   return 0
@@ -202,7 +212,7 @@ cmd_clean() {
   trap 'resume; [[ -z "$TRASH" ]] || rm -rf --one-file-system -- "$TRASH"' EXIT
   trap 'exit 143' INT TERM HUP
   build_map
-  local dirs=() before after cleaned=0 skipped=0 failed=0 drain=0 orphans=() names=() rc
+  local dirs=() before after cleaned=0 skipped=0 failed=0 drain=0 resting=0 orphans=() names=() rc note=""
   while read -r d; do [[ -n "$d" ]] && dirs+=("$d"); done < <(runner_dirs)
   if ((${#dirs[@]} > 0 && UNIT_COUNT == 0)); then
     echo "refusing: found ${#dirs[@]} runner folders and no runner services (is systemd up?)" >&2
@@ -215,6 +225,7 @@ cmd_clean() {
     if [[ -z "${UNIT_FOR[$d]:-}" ]]; then orphans+=("$d"); continue; fi
     if low_enough; then continue; fi
     if draining; then drain=1; break; fi
+    if rests "$d"; then resting=$((resting + 1)); continue; fi
     clean_runner "$d" "${UNIT_FOR[$d]}"; rc=$?
     case "$rc" in
       0) cleaned=$((cleaned + 1)); names+=("$(basename "$d")") ;;
@@ -227,7 +238,14 @@ cmd_clean() {
   if ((drain)); then log "a drain started: this run stops here"
   else clean_host; fi
   after="$(used_mb)"
-  log "clean dry=$DRY cleaned=$cleaned skipped=$skipped not_back=$failed not_moved=$UNMOVED orphans=${#orphans[@]} freed_mb=$((before - after)) before_mb=$before used_mb=$after$(host_free) runners=$(IFS=,; echo "${names[*]:-none}")"
+  # Count what this run cleared. The change in used space also holds what the jobs wrote.
+  # A runner with a folder that cannot move rests too: a person must fix it, and an early retry
+  # would only empty its other caches again.
+  if ((DOWN_TO > 0 && !DRY && !drain && !failed && CLEARED_MB < MIN_GAIN_MB)) && ! low_enough; then
+    note=" target not reachable"
+    ((${#names[@]} == 0)) || { mkdir -p "$STATE" && (cd "$STATE" && touch -- "${names[@]}"); } || log "could not save the rest in $STATE"
+  fi
+  log "clean dry=$DRY cleaned=$cleaned skipped=$skipped not_back=$failed not_moved=$UNMOVED orphans=${#orphans[@]} freed_mb=$((before - after)) before_mb=$before used_mb=$after$(host_free) resting=$resting cleared_mb=$CLEARED_MB$note runners=$(IFS=,; echo "${names[*]:-none}")"
   ((failed == 0)) || exit 4
   ((UNMOVED == 0)) || exit 5
 }
@@ -255,7 +273,7 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
-  sed 's/^Description=.*/Description=Clean idle GitHub Actions runners when the disk is over its limit/; s/ clean$/ clean --over 300 --down-to 270/' \
+  sed 's/^Description=.*/Description=Clean idle GitHub Actions runners when the disk is over its limit/; s/ clean$/ clean --over 340 --down-to 310/' \
     /etc/systemd/system/runner-host-maint.service >/etc/systemd/system/runner-host-limit.service
   cat >/etc/systemd/system/runner-host-limit.timer <<'UNIT'
 [Unit]
