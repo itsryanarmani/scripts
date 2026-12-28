@@ -25,6 +25,7 @@
 #   rest       a run clears 2 and misses the target    the log says so, and the runner rests for 6 hours,
 #                                                       but not in a plain clean
 #   rest-dead  such a run stops at a dead runner        nothing rests
+#   rest-unmoved  such a run could not move a folder    nothing rests, so the next run tries again
 #   gain       a run clears 20 and misses the target    the runner does not rest
 #   host-low   the Windows disk has little space        the log line says so
 #   options    --down-to without a higher --over        exit 2, nothing goes
@@ -160,9 +161,12 @@ check gain '! full few && [[ ! -e $t/state/few ]] && ! tail -1 $t/log | grep -q 
 echo 81919 >"$t/c"; clean --over 900; check host-low 'tail -1 $t/log | grep -q "host_free_mb=81919 HOST DISK LOW runners=none$"'
 echo 81920 >"$t/c"; clean --over 900; check host-ok 'tail -1 $t/log | grep -q "host_free_mb=81920 runners=none$"'
 rm -f "$t/c"
-fresh; runner few; fill few 4; runner dead; fill dead 2; touch "$t/root/dead/.dies"; runner hot busy; fill hot 100; sleep 0.3
+fresh; runner few; fill few 2; runner dead; fill dead 1; touch "$t/root/dead/.dies"; runner hot busy; fill hot 100; sleep 0.3
 clean --over 90 --down-to 75
 check rest-dead '[[ $rc == 4 && ! -e $t/state/few ]] && ! full few && ! tail -1 $t/log | grep -q "not reachable"'
+
+fresh; runner few; fill few 2; chown root "$t/root/few/home/.npm/_cacache"; runner hot busy; fill hot 100; touch "$t/scale"; sleep 0.3
+clean --over 90 --down-to 75; check rest-unmoved '[[ $rc == 5 && ! -e $t/state/few ]] && ! full few'
 rm -f "$t/scale"
 fresh; runner stuck; rm -r "$t/root/stuck/_work"/{app,_temp}; chown root "$t/root/stuck/home"{,/.bun/install,/.npm}; sleep 0.3
 clean; check stuck '[[ $rc == 5 ]] && [[ -d $t/root/stuck/home/.cache/x ]] && runs stuck && tail -1 $t/log | grep -q "cleaned=0 .* runners=none$"'

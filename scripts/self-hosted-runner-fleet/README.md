@@ -236,7 +236,7 @@ its next check. Each run writes one line to
 `/var/log/runner-host-maint.log`: used space before and after, the free space of the Windows disk,
 and the cleaned runners. Each name there is one cold start. A run that does nothing logs the reason.
 
-A run with `--down-to` that clears less than 5 GB and misses its target writes "target not reachable"
+A run with `--down-to` that clears less than 5 GB in the runner folders and misses its target writes "target not reachable"
 in that line. The rest of the disk is then in busy runners or outside the lists of `clean`. The runners that it cleaned
 rest for 6 hours, so their jobs do not start with empty caches every 30 minutes. A plain `clean`
 ignores the rest. `HOST DISK LOW` means that the Windows disk has less than 80 GB free.

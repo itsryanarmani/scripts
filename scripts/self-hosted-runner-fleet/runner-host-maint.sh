@@ -22,7 +22,7 @@
 #   5. Journal, apt cache, fstrim.
 # With --over GB, "clean" does nothing while the disk of / holds less than that. With --down-to GB
 # it starts with the idle runner that holds the most and stops when / holds less than that.
-# When such a run clears less than 5 GB and misses the target, its log line says "target not
+# When such a run clears less than 5 GB in the runner folders and misses the target, its log line says "target not
 # reachable", and the next runs with --down-to leave the runners that it cleaned alone for 6 hours.
 # While a drain of the host runs, "clean" does nothing. A drain renews the file /run/dell-drain
 # each minute, so a file older than 20 minutes is left over.
@@ -137,8 +137,8 @@ clean_runner() {
   if ! systemctl is-active --quiet "$unit" || [[ "$(ps -o stat= -p "$listener")" != [SR]* ]]; then
     log "NOT BACK: $name ($unit) after its cleanup"; return 2
   fi
-  chmod 700 "$trash"; k="$(du -sm "$trash" | cut -f1)"; CLEARED_MB=$((CLEARED_MB + ${k:-0}))
-  rm -rf --one-file-system -- "${trash:?}"; TRASH=''
+  chmod 700 "$trash"; k="$(du -sm "$trash" | cut -f1)"
+  rm -rf --one-file-system -- "${trash:?}" && CLEARED_MB=$((CLEARED_MB + ${k:-0})); TRASH=''
   old_logs "$d"
   ((moved > 0)) || return 1
   return 0
@@ -235,9 +235,9 @@ cmd_clean() {
   else clean_host; fi
   after="$(used_mb)"
   # Count what this run cleared. The change in used space also holds what the jobs wrote.
-  if ((DOWN_TO > 0 && !DRY && !drain && !failed && CLEARED_MB < MIN_GAIN_MB)) && ! low_enough; then
+  if ((DOWN_TO > 0 && !DRY && !drain && !failed && !UNMOVED && CLEARED_MB < MIN_GAIN_MB)) && ! low_enough; then
     note=" target not reachable"
-    ((${#names[@]} == 0)) || { mkdir -p "$STATE" && (cd "$STATE" && touch -- "${names[@]}"); }
+    ((${#names[@]} == 0)) || { mkdir -p "$STATE" && (cd "$STATE" && touch -- "${names[@]}"); } || log "could not save the rest in $STATE"
   fi
   log "clean dry=$DRY cleaned=$cleaned skipped=$skipped not_back=$failed not_moved=$UNMOVED orphans=${#orphans[@]} freed_mb=$((before - after)) before_mb=$before used_mb=$after$(host_free) resting=$resting cleared_mb=$CLEARED_MB$note runners=$(IFS=,; echo "${names[*]:-none}")"
   ((failed == 0)) || exit 4
