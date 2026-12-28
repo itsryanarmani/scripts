@@ -237,7 +237,7 @@ its next check. Each run writes one line to
 and the cleaned runners. Each name there is one cold start. A run that does nothing logs the reason.
 
 A run with `--down-to` that clears less than 5 GB and misses its target writes "target not reachable"
-in that line. Most of the disk is then outside the lists of `clean`. The runners that it cleaned
+in that line. The rest of the disk is then in busy runners or outside the lists of `clean`. The runners that it cleaned
 rest for 6 hours, so their jobs do not start with empty caches every 30 minutes. A plain `clean`
 ignores the rest. `HOST DISK LOW` means that the Windows disk has less than 80 GB free.
 

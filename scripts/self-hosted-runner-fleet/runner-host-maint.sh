@@ -235,7 +235,7 @@ cmd_clean() {
   else clean_host; fi
   after="$(used_mb)"
   # Count what this run cleared. The change in used space also holds what the jobs wrote.
-  if ((DOWN_TO > 0 && !DRY && !drain && CLEARED_MB < MIN_GAIN_MB)) && ! low_enough; then
+  if ((DOWN_TO > 0 && !DRY && !drain && !failed && CLEARED_MB < MIN_GAIN_MB)) && ! low_enough; then
     note=" target not reachable"
     ((${#names[@]} == 0)) || { mkdir -p "$STATE" && (cd "$STATE" && touch -- "${names[@]}"); }
   fi
