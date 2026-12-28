@@ -217,6 +217,9 @@ clean_host() {
   run fstrim / >/dev/null 2>&1
 }
 
+# Sets the variable of cmd_clean, so that the end of the run knows it too.
+drain_now() { draining && { drain=1; log "a drain started: this run stops here"; }; }
+
 cmd_clean() {
   local d
   exec 9>/var/lock/runner-host-maint.lock
@@ -262,9 +265,10 @@ cmd_clean() {
   for d in "${dirs[@]}"; do
     if ((DOWN_TO == 0 || drain || failed)) || low_enough; then break; fi
     [[ -z "$ONLY" || "$(basename "$d")" == "$ONLY" ]] && [[ -n "${UNIT_FOR[$d]:-}" ]] && ! rests "$d" || continue
+    if drain_now; then break; fi
     clean_runner "$d" "${UNIT_FOR[$d]}"; rc=$?
     case "$rc" in 0) stores+=("$(basename "$d")") ;; 2) failed=1 ;; esac
-    if draining; then drain=1; log "a drain started: this run stops here"; fi
+    if drain_now; then break; fi
   done
   ((DRY || ${#stores[@]} == 0)) || rest "${stores[@]}"
   after="$(used_mb)"

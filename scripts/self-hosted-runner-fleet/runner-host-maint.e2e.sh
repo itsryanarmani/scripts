@@ -35,6 +35,7 @@
 #   store-rest the next run also misses the target      the new store stays
 #   store-enough, store-daily  the target is reached, or no --down-to    no store goes
 #   store-drain  a drain starts during this step       no other store goes, and the log says so
+#   store-drain-first  it starts just before this step  no store goes
 #   store-drain-last  it starts at the last store      no "not reachable"
 #   store-swap   the swap does not work                the store stays whole, exit 5
 #   store-link   a job plants a link in the trash      the target of the link keeps its owner
@@ -218,6 +219,9 @@ clean --over 90 --down-to 75; check store-dead '[[ $rc == 4 ]] && whole next && 
 only_stores() { fresh; rm -rf "$t/state"; for x in "$@"; do runner $x; rm -r "$t/root/$x"/{_work/{app,_temp},home}; store $x 6; done; runner hot busy; fill hot 100; sleep 0.3; }
 only_stores begin after; clean --over 90 --down-to 75; rm -f "$t/drain"
 check store-drain '[[ $rc == 0 ]] && ! whole begin && whole after && grep -q "a drain started" $t/out && ! tail -1 $t/log | grep -q "not reachable"'
+cp "$t/bin/fstrim" "$t/fstrim"; echo "touch $t/drain" >>"$t/bin/fstrim"
+only_stores few; clean --over 90 --down-to 75; rm -f "$t/drain"; mv "$t/fstrim" "$t/bin/fstrim"
+check store-drain-first 'whole few && ! tail -1 $t/log | grep -q "not reachable"'
 only_stores begin; store begin 2; clean --over 90 --down-to 75; rm -f "$t/drain"
 check store-drain-last '! whole begin && ! tail -1 $t/log | grep -q "not reachable"'
 only_stores few; chmod 2775 "$t/root/few/bun-cache"
