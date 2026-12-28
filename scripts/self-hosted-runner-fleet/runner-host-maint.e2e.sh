@@ -64,6 +64,10 @@
 #   co-died    the log has no result, the job died      nothing goes for 6 hours
 #   co-rooted  root owns a folder in the checkout       exit 5, and the next run leaves the runner alone
 #   co-max     7 runners are ready                      5 go in the first run, 2 in the next
+#   co-max-stuck  7 runners, and nothing can move         5 are paused, not more
+#   cache      <repo>/.next-build-cache in a workspace  a plain clean and --checkouts keep it, the rest goes;
+#              a link with that name                    the link goes, its target stays
+#   cache-low  the same with --down-to                  it goes
 #   co-dead    a runner does not come back              exit 4, the next runner stays
 #   co-drain   a drain starts during this step          the next runner stays
 #   co-over    the disk is also over the limit          both steps run, and only the second counts for the rest
@@ -331,15 +335,22 @@ n=$(wc -l <"$t/paused"); clean --checkouts --over 1000000 --down-to 1; check co-
 fresh; for x in 1 2 3 4 5 6 7; do checkout r$x; done; sleep 0.3
 under; check co-max '[[ $rc == 0 ]] && bare r5 && built r6 && built r7 && tail -1 $t/log | grep -q "checkouts=r1,r2,r3,r4,r5 "'
 under; check co-max-next 'bare r6 && bare r7'
+fresh; for x in 1 2 3 4 5 6 7; do checkout r$x; c="$t/root/r$x/_work/app/app"; mkdir "$c/dist"; rm -r "$c/node_modules" "$c/apps/web"/{node_modules,.next}; touch "$c/dist/f"; chown root "$c/dist"; done; sleep 0.3
+under; check co-max-stuck '[[ $rc == 5 && $(sort -u $t/paused | wc -l) == 1 && $(wc -l <$t/paused) == 5 ]]'
+fresh; rm -rf "$t/state"; checkout warm; w="$t/root/warm/_work/app"; mkdir -p "$w/.next-build-cache/web" "$w/z" "$t/root/warm/_work/linked"; ln -s "$t/prey" "$t/root/warm/_work/linked/.next-build-cache"; chown -Rh nobody: "$t/root/warm/_work"; sleep 0.3
+under; check cache-checkouts '[[ $rc == 0 && -d $w/.next-build-cache/web ]] && bare warm'
+clean; check cache '[[ $rc == 0 && -d $w/.next-build-cache/web && ! -e $w/app && ! -e $w/z && ! -e $t/root/warm/_work/linked && ! -e $t/root/warm/home/.cache && -d $t/prey/web ]] && runs warm'
+n=$(wc -l <"$t/paused"); clean; check cache-again '[[ $rc == 0 && $(wc -l <$t/paused) == "$n" && -d $w/.next-build-cache/web ]]'
+runner hot busy; fill hot 100; touch "$t/scale"; sleep 0.3; clean --over 90 --down-to 75; check cache-low '[[ $rc == 0 && ! -e $w ]]'
 fresh; checkout dead; touch "$t/root/dead/.dies"; checkout next; sleep 0.3
 under; check co-dead '[[ $rc == 4 ]] && built next && tail -1 $t/log | grep -q "not back"'
 fresh; checkout begin; checkout next; sleep 0.3
 under; rm -f "$t/drain"; check co-drain '[[ $rc == 0 ]] && bare begin && built next && runs begin && tail -1 $t/log | grep -q "a drain started"'
 fresh; rm -rf "$t/state"; checkout few; head -c 20M /dev/zero >"$t/root/few/_work/app/app/node_modules/a/f"; chown -R nobody: "$t/root/few"; runner hot busy; fill hot 100; touch "$t/scale"; sleep 0.3
-clean --checkouts --over 90 --down-to 75; rm -f "$t/scale"
+clean --checkouts --over 90 --down-to 75
 check co-over '[[ $rc == 0 && ! -e $t/root/few/_work/app && -e $t/state/few ]] && tail -1 $t/log | grep -qE "cleared_mb=[0-9]{1,4} .*checkouts=few checkouts_mb=[0-9]{5} target not reachable runners=few$"'
 only_stores few; mkdir -m 700 "$t/prize"
 runuser -u nobody -- perl -e 'while (1) { for (glob "$ARGV[0]/.clean.*") { symlink $ARGV[1], "$_/old/$ARGV[2]" } }' "$t/root" "$t/prize" "${LINK:-1}" & disown -a
 for x in 1 2 3 4 5 6; do rm -rf "$t/state"; store few 6; clean --over 90 --down-to 75; done; pkill -f "^perl -e while"
-check store-link '[[ "$(stat -c %U:%a $t/prize)" == root:700 && -d $t/root/few/bun-cache && ! -L $t/root/few/bun-cache ]]'
+check store-link '[[ "$(stat -c %U:%a $t/prize)" == root:700 && -d $t/root/few/bun-cache && ! -L $t/root/few/bun-cache ]] && grep -q "before_mb=[0-9]* .*cleared_mb=" <(tail -1 $t/log)'
 exit "$bad"
