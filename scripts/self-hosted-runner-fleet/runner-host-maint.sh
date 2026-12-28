@@ -98,10 +98,9 @@ clean_runner() {
   listener="$(pgrep -f "^$d/.*Runner\.Listener ")"
   [[ "$listener" =~ ^[0-9]+$ ]] || { echo "no single listener, left alone: $name"; return 1; }
   if busy "$d" "$listener"; then echo "busy, skipped: $name"; return 1; fi
-  ((DRY)) || find "$d/_diag" -type f -mtime +7 -delete 2>/dev/null
   for k in "${KEEP_IN_WORK[@]}"; do find_args+=(! -name "$k"); done
   mapfile -t entries < <(targets "$d" "${find_args[@]}")
-  ((${#entries[@]} > 0)) || { echo "nothing to clear: $name"; return 1; }
+  ((${#entries[@]} > 0)) || { ((DRY)) || old_logs "$d"; echo "nothing to clear: $name"; return 1; }
   if ((DRY)); then
     k="$(cd "$d" && du -scm /dev/null "${entries[@]}" 2>/dev/null | tail -1 | cut -f1)"; DRY_MB=$((DRY_MB + ${k:-0}))
     echo "dry-run: $name ${#entries[@]} folders, ${k:-0} MB"
@@ -134,12 +133,15 @@ clean_runner() {
     log "NOT BACK: $name ($unit) after its cleanup"; return 2
   fi
   chmod 700 "$trash"; rm -rf --one-file-system -- "${trash:?}"; TRASH=''
+  old_logs "$d"
   ((moved > 0)) || return 1
   return 0
 }
 
 # A job runs, or the listener has a child that will become one.
 busy() { busy_in "$1" || pgrep -P "$2" >/dev/null 2>&1; }
+# Only for a runner that is idle, and after a clean only when it is back.
+old_logs() { find "$1/_diag" -type f -mtime +7 -delete 2>/dev/null; }
 resume() { [[ -z "$PAUSED" ]] || kill -CONT "$PAUSED" 2>/dev/null; PAUSED=''; }
 # What to clear, relative to the runner folder: a fixed list of caches, and _work but for the kept names.
 targets() {

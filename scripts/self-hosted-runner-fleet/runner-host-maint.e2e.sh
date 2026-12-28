@@ -75,7 +75,7 @@ runner() { # <name> [busy]
   [[ "${2:-}" != busy ]] || bash -c "exec -a '$d/bin/Runner.Worker spawn' sleep 300" &
   disown -a
 }
-clean() { PATH="$t/bin:$PATH" RUNNER_ROOT="$t/root" RUNNER_MAINT_LOG="$t/log" RUNNER_SERVICE_USER=no-such-user RUNNER_DRAIN_MARK="$t/drain" bash "$script" clean "$@" >"$t/out" 2>&1; rc=$?; }
+clean() { PATH="$t/bin:$PATH" RUNNER_ROOT="$t/root" RUNNER_MAINT_LOG="$t/log" RUNNER_SERVICE_USER=no-such-user RUNNER_DRAIN_MARK="$t/drain" RUNNER_HOST_DISK="$t/no-disk" bash "$script" clean "$@" >"$t/out" 2>&1; rc=$?; }
 full() { [[ -d "$t/root/$1/_work/app" && -d "$t/root/$1/home/.cache/x" ]]; }
 runs() { [[ "$(ps -o stat= -p "$(pgrep -f "^$t/root/$1/bin/Runner.Listener")")" == S* ]]; }
 fresh() { pkill -f "^$t/root/"; rm -rf "$t/root" "$t/paused"; mkdir -p "$t/root" "$t/outside/install/cache/keep"; }
@@ -95,8 +95,8 @@ check late 'full late && runs late'
 n=$(wc -l <$t/paused); clean --only idle; check again '[[ $rc == 0 && $(wc -l <$t/paused) == "$n" ]] && tail -1 $t/log | grep -q "runners=none"'
 check off 'full off'
 check trash '[[ -z "$(find $t/root -maxdepth 1 -name ".clean*")" ]]'
-fresh; runner dead; touch "$t/root/dead/.dies"; runner next; sleep 0.3
-clean; check dead '[[ $rc == 4 ]] && grep -q "NOT BACK: dead" $t/log && full next'
+fresh; runner dead; touch "$t/root/dead/.dies"; touch -d '8 days ago' "$t/root/dead/_diag/old"; runner next; sleep 0.3
+clean; check dead '[[ $rc == 4 && -e $t/root/dead/_diag/old ]] && grep -q "NOT BACK: dead" $t/log && full next'
 fresh; runner killed; sleep 0.3
 clean; check killed '[[ $rc != 0 ]] && full killed && runs killed && [[ -z "$(find $t/root -maxdepth 1 -name ".clean*")" ]]'
 fresh; runner rooted; runner leftover busy; chown root "$t/root/rooted/home/.npm/_cacache"; mkdir -p "$t/root/.clean.abc/old/1"; sleep 0.3
