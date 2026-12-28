@@ -233,7 +233,7 @@ The virtual disk file of WSL2 is as large as the worst moment since its last com
 limit is checked often. With `--down-to` the other runners keep their packages. Only one `clean`
 runs at a time, and none runs while a drain renews `/run/dell-drain`. Each run writes one line to
 `/var/log/runner-host-maint.log`: used space before and after, the free space of the Windows disk,
-and the cleaned runners. Each name there is one cold start.
+and the cleaned runners. Each name there is one cold start. A run that does nothing logs the reason.
 
 A runner folder is a folder with a `.runner` or `config.sh` file. One with no service is
 listed as an orphan. `--prune-orphans` deletes it. `clean` refuses to run when it finds

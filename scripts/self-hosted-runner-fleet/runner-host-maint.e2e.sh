@@ -14,7 +14,9 @@
 #                                                       also under the --over limit, but not in a dry run
 #   under      the disk is under the --over limit       nothing goes
 #   drain      a drain runs                             nothing goes; an old drain file does not count
-#   second     another cleaner holds the lock           nothing goes
+#   mid-drain  a drain starts while a runner is cleaned  the next runner stays, the host steps do not run
+#   second     another cleaner holds the lock           a limit run ends, a plain clean waits for its turn
+#   diag       only an old log is left in a runner      it goes
 #   down-to    idle runners of 30, 20 and 10, a busy    only the largest idle one goes, and the log names it
 #              one of 40, limit 90, target 75
 #   again      the runner was cleaned before            it is not paused and not in the log line
@@ -37,7 +39,7 @@ case "\$1" in
     [[ ! -e "$t/root/\$name/.dies" ]] || touch "$t/root/\$name/.off" ;;
 esac
 S
-for c in fstrim journalctl apt-get; do printf '#!/bin/sh\n' >"$t/bin/$c"; done
+for c in fstrim journalctl apt-get; do printf '#!/bin/sh\necho %s >>%s\n' "$c" "$t/host" >"$t/bin/$c"; done
 # "late" and "killed": act while the listener is paused, which is when the script looks for children the second time.
 cat >"$t/bin/pgrep" <<S
 #!/bin/bash
@@ -45,6 +47,7 @@ if [[ "\$1" == -P && "\$(ps -o stat= -p "\$2")" == T* ]]; then
   echo paused >>"$t/paused"
   case "\$(ps -o args= -p "\$2")" in
     */late/*) echo child; exit 0 ;;
+    */begin/*) touch "$t/drain" ;;
     */killed/*) kill -TERM "\$PPID"; sleep 1 ;;
   esac
 fi
@@ -101,9 +104,16 @@ check leftover 'runs leftover && full leftover'
 fresh; runner idle; sleep 0.3
 touch "$t/drain"; clean; check drain '[[ $rc == 0 ]] && grep -q "a drain runs" $t/out && full idle && ! [[ -e $t/paused ]]'
 exec 8>/var/lock/runner-host-maint.lock; flock 8; touch -d '21 minutes ago' "$t/drain"
-clean 8>&-; check second '[[ $rc == 0 ]] && grep -q "another run is active" $t/out && full idle'
-exec 8>&-
-clean; check old-drain-file '[[ $rc == 0 ]] && ! full idle'
+clean --over 1 8>&-; check second '[[ $rc == 0 ]] && grep -q "another run is active" $t/out && full idle'
+(sleep 1) & exec 8>&-
+clean; check second-waits '[[ $rc == 0 ]] && ! full idle'
+touch -d '8 days ago' "$t/root/idle/_diag/old"; touch "$t/root/idle/_diag/new"; clean
+check diag '[[ ! -e $t/root/idle/_diag/old && -e $t/root/idle/_diag/new ]]'
+fresh; runner begin; runner next; rm -f "$t/drain" "$t/host"; sleep 0.3; clean
+check mid-drain '[[ $rc == 0 && ! -e $t/host ]] && ! full begin && runs begin && full next && tail -1 $t/log | grep -q "runners=begin$"'
+rm -f "$t/drain"; clean; check after-drain '[[ $(wc -l <$t/host) == 3 ]] && ! full next'
+kill -STOP "$(pgrep -f "^$t/root/next/bin/Runner.Listener")"; touch "$t/drain"; clean
+check drain-resumes 'grep -q "a drain runs" $t/out && runs next'
 rm -f "$t/drain"
 
 fresh; for x in small:10 large:30 mid:20 hot:40; do

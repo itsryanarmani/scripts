@@ -96,6 +96,7 @@ clean_runner() {
   listener="$(pgrep -f "^$d/.*Runner\.Listener ")"
   [[ "$listener" =~ ^[0-9]+$ ]] || { echo "no single listener, left alone: $name"; return 1; }
   if busy "$d" "$listener"; then echo "busy, skipped: $name"; return 1; fi
+  ((DRY)) || find "$d/_diag" -type f -mtime +7 -delete 2>/dev/null
   for k in "${KEEP_IN_WORK[@]}"; do find_args+=(! -name "$k"); done
   mapfile -t entries < <(targets "$d" "${find_args[@]}")
   ((${#entries[@]} > 0)) || { echo "nothing to clear: $name"; return 1; }
@@ -130,7 +131,6 @@ clean_runner() {
     log "NOT BACK: $name ($unit) after its cleanup"; return 2
   fi
   chmod 700 "$trash"; rm -rf --one-file-system -- "${trash:?}"; TRASH=''
-  find "$d/_diag" -type f -mtime +7 -delete 2>/dev/null
   return 0
 }
 
@@ -158,40 +158,8 @@ largest_first() {
   done | sort -rn | cut -f2-
 }
 
-cmd_clean() {
-  local d
-  exec 9>/var/lock/runner-host-maint.lock
-  flock -n 9 || { echo "another run is active"; exit 0; }
-  if draining; then log "clean: a drain runs, nothing to do"; exit 0; fi
-  # A cleaner that was killed can leave these two behind.
-  if ! ((DRY)); then
-    for d in $(pgrep -f "^$ROOT/.*Runner\.Listener "); do [[ "$(ps -o stat= -p "$d")" != T* ]] || kill -CONT "$d"; done
-    rm -rf --one-file-system -- "$ROOT"/.clean.*
-  fi
-  if (($(used_mb) < OVER * 1024)); then log "clean: under the limit of $OVER GB, nothing to do. used_mb=$(used_mb)$(host_free)"; exit 0; fi
-  trap 'resume; [[ -z "$TRASH" ]] || rm -rf --one-file-system -- "$TRASH"' EXIT
-  trap 'exit 143' INT TERM HUP
-  build_map
-  local dirs=() before after cleaned=0 skipped=0 failed=0 orphans=() names=() rc
-  while read -r d; do [[ -n "$d" ]] && dirs+=("$d"); done < <(runner_dirs)
-  if ((${#dirs[@]} > 0 && UNIT_COUNT == 0)); then
-    echo "refusing: found ${#dirs[@]} runner folders and no runner services (is systemd up?)" >&2
-    exit 3
-  fi
-  before="$(used_mb)"
-  if ((DOWN_TO > 0 && ${#dirs[@]} > 0)); then mapfile -t dirs < <(printf '%s\n' "${dirs[@]}" | largest_first); fi
-  for d in "${dirs[@]}"; do
-    [[ -z "$ONLY" || "$(basename "$d")" == "$ONLY" ]] || continue
-    if [[ -z "${UNIT_FOR[$d]:-}" ]]; then orphans+=("$d"); continue; fi
-    if low_enough; then continue; fi
-    if draining; then log "a drain started: no more runners in this run"; break; fi
-    clean_runner "$d" "${UNIT_FOR[$d]}"; rc=$?
-    case "$rc" in
-      0) cleaned=$((cleaned + 1)); names+=("$(basename "$d")") ;;
-      2) failed=1; break ;; # Do not touch another runner.
-      *) skipped=$((skipped + 1)) ;;
-    esac
-  done
+# Everything outside the runner folders that have a service. Uses the variables of cmd_clean.
+clean_host() {
   for d in "${orphans[@]}"; do
     # Also keep a folder with a live listener: its unit may have another name.
     if ((PRUNE_ORPHANS)) && ! busy_in "$d" && ! pgrep -f "$d/.*Runner\.Listener" >/dev/null 2>&1; then
@@ -211,6 +179,47 @@ cmd_clean() {
   run journalctl --vacuum-size=100M >/dev/null 2>&1
   run apt-get clean
   run fstrim / >/dev/null 2>&1
+}
+
+cmd_clean() {
+  local d
+  exec 9>/var/lock/runner-host-maint.lock
+  # The limit is checked again soon, but the daily clean must not get lost behind a limit run.
+  flock -w "$((OVER > 0 ? 0 : 1800))" 9 || { log "clean: another run is active, nothing to do"; exit 0; }
+  # A cleaner that was killed can leave a paused listener and a trash folder behind.
+  if ! ((DRY)); then
+    for d in $(pgrep -f "^$ROOT/.*Runner\.Listener "); do [[ "$(ps -o stat= -p "$d")" != T* ]] || kill -CONT "$d"; done
+  fi
+  if draining; then log "clean: a drain runs, nothing to do"; exit 0; fi
+  ((DRY)) || rm -rf --one-file-system -- "$ROOT"/.clean.*
+  if (($(used_mb) < OVER * 1024)); then log "clean: under the limit of $OVER GB, nothing to do. used_mb=$(used_mb)$(host_free)"; exit 0; fi
+  trap 'resume; [[ -z "$TRASH" ]] || rm -rf --one-file-system -- "$TRASH"' EXIT
+  trap 'exit 143' INT TERM HUP
+  build_map
+  local dirs=() before after cleaned=0 skipped=0 failed=0 drain=0 orphans=() names=() rc
+  while read -r d; do [[ -n "$d" ]] && dirs+=("$d"); done < <(runner_dirs)
+  if ((${#dirs[@]} > 0 && UNIT_COUNT == 0)); then
+    echo "refusing: found ${#dirs[@]} runner folders and no runner services (is systemd up?)" >&2
+    exit 3
+  fi
+  before="$(used_mb)"
+  if ((DOWN_TO > 0 && ${#dirs[@]} > 0)); then mapfile -t dirs < <(printf '%s\n' "${dirs[@]}" | largest_first); fi
+  for d in "${dirs[@]}"; do
+    [[ -z "$ONLY" || "$(basename "$d")" == "$ONLY" ]] || continue
+    if [[ -z "${UNIT_FOR[$d]:-}" ]]; then orphans+=("$d"); continue; fi
+    if low_enough; then continue; fi
+    if draining; then drain=1; break; fi
+    clean_runner "$d" "${UNIT_FOR[$d]}"; rc=$?
+    case "$rc" in
+      0) cleaned=$((cleaned + 1)); names+=("$(basename "$d")") ;;
+      2) failed=1; break ;; # Do not touch another runner.
+      *) skipped=$((skipped + 1)) ;;
+    esac
+  done
+  # A drain can also start after the last runner.
+  if draining; then drain=1; fi
+  if ((drain)); then log "a drain started: this run stops here"
+  else clean_host; fi
   after="$(used_mb)"
   log "clean dry=$DRY cleaned=$cleaned skipped=$skipped not_back=$failed not_moved=$UNMOVED orphans=${#orphans[@]} freed_mb=$((before - after)) before_mb=$before used_mb=$after$(host_free) runners=$(IFS=,; echo "${names[*]:-none}")"
   ((failed == 0)) || exit 4
