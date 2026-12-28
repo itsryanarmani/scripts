@@ -13,6 +13,13 @@
 #   leftover   an earlier cleaner was killed hard       its trash goes, its paused listener runs again,
 #                                                       also under the --over limit, but not in a dry run
 #   under      the disk is under the --over limit       nothing goes
+#   drain      a drain runs                             nothing goes; an old drain file does not count
+#   second     another cleaner holds the lock           nothing goes
+#   down-to    idle runners of 30, 20 and 10, a busy    only the largest idle one goes, and the log names it
+#              one of 40, limit 90, target 75
+#   again      the runner was cleaned before            it is not paused and not in the log line
+#   unknown    folders that are not on the lists        they stay, in a runner folder and beside it
+#   options    --down-to without a higher --over        exit 2, nothing goes
 set -uo pipefail
 [[ "$(id -u)" == 0 && "$(uname)" == Linux ]] || { echo "needs root on Linux" >&2; exit 2; }
 script="$(cd "$(dirname "$0")" && pwd)/runner-host-maint.sh"
@@ -43,6 +50,12 @@ if [[ "\$1" == -P && "\$(ps -o stat= -p "\$2")" == T* ]]; then
 fi
 exec /usr/bin/pgrep "\$@"
 S
+# "down-to": each MB below the fake fleet counts as 1 GB on the disk.
+cat >"$t/bin/df" <<S
+#!/bin/bash
+[[ -e "$t/scale" && "\$*" == "-m /" ]] || exec /usr/bin/df "\$@"
+printf 'head\\nfake 0 %s 0\\n' "\$((\$(du -sm "$t/root" | cut -f1) * 1024))"
+S
 chmod +x "$t"/bin/*
 
 runner() { # <name> [busy]
@@ -54,7 +67,7 @@ runner() { # <name> [busy]
   [[ "${2:-}" != busy ]] || bash -c "exec -a '$d/bin/Runner.Worker spawn' sleep 300" &
   disown -a
 }
-clean() { PATH="$t/bin:$PATH" RUNNER_ROOT="$t/root" RUNNER_MAINT_LOG="$t/log" RUNNER_SERVICE_USER=no-such-user bash "$script" clean "$@" >"$t/out" 2>&1; rc=$?; }
+clean() { PATH="$t/bin:$PATH" RUNNER_ROOT="$t/root" RUNNER_MAINT_LOG="$t/log" RUNNER_SERVICE_USER=no-such-user RUNNER_DRAIN_MARK="$t/drain" bash "$script" clean "$@" >"$t/out" 2>&1; rc=$?; }
 full() { [[ -d "$t/root/$1/_work/app" && -d "$t/root/$1/home/.cache/x" ]]; }
 runs() { [[ "$(ps -o stat= -p "$(pgrep -f "^$t/root/$1/bin/Runner.Listener")")" == S* ]]; }
 fresh() { pkill -f "^$t/root/"; rm -rf "$t/root" "$t/paused"; mkdir -p "$t/root" "$t/outside/install/cache/keep"; }
@@ -69,8 +82,9 @@ r="$t/root/idle"
 check idle '[[ $rc == 0 && ! -e $r/_work/app && ! -e $r/_work/_temp && ! -e $r/home/.cache && ! -e $r/home/.npm/_cacache && ! -e $r/home/.bun/install/cache ]]'
 check kept '[[ -d $r/_work/_tool && -d $r/home/.bun/bin && -e $r/home/.config/keep && -e $r/.runner ]] && runs idle'
 check linked '[[ -d $t/outside/install/cache/keep && ! -e $t/root/linked/home/.cache ]] && runs linked'
-check busy 'full busy && runs busy && [[ $(wc -l <$t/paused) == 4 ]]'
+check busy 'full busy && runs busy && [[ $(wc -l <$t/paused) == 3 ]]'
 check late 'full late && runs late'
+n=$(wc -l <$t/paused); clean --only idle; check again '[[ $rc == 0 && $(wc -l <$t/paused) == "$n" ]] && tail -1 $t/log | grep -q "runners=none"'
 check off 'full off'
 check trash '[[ -z "$(find $t/root -maxdepth 1 -name ".clean*")" ]]'
 fresh; runner dead; touch "$t/root/dead/.dies"; runner next; sleep 0.3
@@ -84,4 +98,24 @@ clean --over 1000000; check leftover-under '[[ ! -e $t/root/.clean.abc ]] && run
 clean
 check rooted '[[ $rc == 5 ]] && grep -q "could not move: rooted/home/.npm/_cacache" $t/log && [[ ! -e $t/root/rooted/home/.cache ]] && runs rooted'
 check leftover 'runs leftover && full leftover'
+fresh; runner idle; sleep 0.3
+touch "$t/drain"; clean; check drain '[[ $rc == 0 ]] && grep -q "a drain runs" $t/out && full idle && ! [[ -e $t/paused ]]'
+exec 8>/var/lock/runner-host-maint.lock; flock 8; touch -d '21 minutes ago' "$t/drain"
+clean 8>&-; check second '[[ $rc == 0 ]] && grep -q "another run is active" $t/out && full idle'
+exec 8>&-
+clean; check old-drain-file '[[ $rc == 0 ]] && ! full idle'
+rm -f "$t/drain"
+
+fresh; for x in small:10 large:30 mid:20 hot:40; do
+  n="${x%:*}"; if [[ "$n" == hot ]]; then runner hot busy; else runner "$n"; fi
+  head -c "${x#*:}M" /dev/zero >"$t/root/$n/_work/app/data"
+done
+mkdir -p "$t/root/large/unknown" "$t/root/large/home/unknown" "$t/root/notes"; touch "$t/scale"; sleep 0.3
+clean --over 90 --down-to 95; check options '[[ $rc == 2 ]] && full large'
+clean --over 90 --down-to 75
+check down-to '[[ $rc == 0 ]] && ! full large && full mid && full small'
+check down-to-busy 'full hot && [[ -s $t/root/hot/_work/app/data ]] && runs hot && [[ $(wc -l <$t/paused) == 1 ]]'
+check unknown '[[ -d $t/root/large/unknown && -d $t/root/large/home/unknown && -d $t/root/notes ]]'
+check log '[[ $(grep -c "runners=large$" $t/log) == 1 ]] && tail -1 $t/log | grep -qE "before_mb=[0-9]+ used_mb=[0-9]+"'
+clean --over 90 --down-to 75; check down-to-again '[[ $rc == 0 ]] && full mid && tail -1 $t/log | grep -q "under the limit"'
 exit "$bad"

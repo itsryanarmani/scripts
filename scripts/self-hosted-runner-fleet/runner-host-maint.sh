@@ -3,9 +3,10 @@
 # Run on the host itself, as root. Configure with RUNNER_ROOT (default /opt/actions-runner).
 #
 #   runner-host-maint.sh status            disk use, busy workers, dead runner folders
-#   runner-host-maint.sh clean [--dry-run] [--prune-orphans] [--docker] [--over GB] [--only RUNNER]
+#   runner-host-maint.sh clean [--dry-run] [--prune-orphans] [--docker] [--over GB [--down-to GB]]
+#                              [--only RUNNER]
 #   runner-host-maint.sh install-timer     daily systemd timer that runs "clean", and one every
-#                                          4 hours that runs "clean --over 300"
+#                                          30 minutes that runs "clean --over 300 --down-to 270"
 #
 # What "clean" does, in order of risk:
 #   1. For each runner folder whose service is active and has no running job: pause the
@@ -19,7 +20,11 @@
 #      images, stopped containers, unused networks and build cache older than 24 hours.
 #      Docker is shared by the whole host, so this is off by default.
 #   5. Journal, apt cache, fstrim.
-# With --over GB, "clean" does nothing while the disk of / holds less than that.
+# With --over GB, "clean" does nothing while the disk of / holds less than that. With --down-to GB
+# it starts with the idle runner that holds the most and stops when / holds less than that.
+# While a drain of the host runs, "clean" does nothing. A drain renews the file /run/dell-drain
+# each minute, so a file older than 20 minutes is left over.
+# Each run writes one line to the log: used space before and after, and the cleaned runners.
 # A runner folder is a folder that holds .runner or config.sh. A runner folder with no
 # service is a dead registration. "clean" lists it. --prune-orphans deletes it.
 # "clean" refuses to run when it finds runner folders but no runner services at all, because
@@ -29,12 +34,17 @@ shopt -s nullglob
 
 ROOT="${RUNNER_ROOT:-/opt/actions-runner}"
 LOG="${RUNNER_MAINT_LOG:-/var/log/runner-host-maint.log}"
+DRAIN_MARK="${RUNNER_DRAIN_MARK:-/run/dell-drain}"
+HOST_DISK="${RUNNER_HOST_DISK:-/mnt/c}" # On WSL2: the Windows disk that holds the virtual disk file.
 KEEP_IN_WORK=(_tool _actions _update)
 HOME_CACHES=(.cache .npm/_cacache .bun/install/cache)
-DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0
+DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 DOWN_TO=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG" 2>/dev/null; }
 used_mb() { df -m / | awk 'NR==2{print $3}'; }
+host_free() { mountpoint -q "$HOST_DISK" 2>/dev/null && df -m "$HOST_DISK" | awk 'NR==2{print " host_free_mb="$4}'; }
+draining() { [[ -n "$(find "$DRAIN_MARK" -mmin -20 2>/dev/null)" ]]; }
+low_enough() { ((DOWN_TO > 0 && $(used_mb) < DOWN_TO * 1024)); }
 real() { readlink -f -- "$1" 2>/dev/null || printf '%s' "$1"; }
 is_runner_dir() { [[ -f "$1/.runner" || -f "$1/config.sh" ]]; }
 any_busy() { pgrep -f 'Runner\.Worker' >/dev/null 2>&1; }
@@ -87,8 +97,9 @@ clean_runner() {
   [[ "$listener" =~ ^[0-9]+$ ]] || { echo "no single listener, left alone: $name"; return 1; }
   if busy "$d" "$listener"; then echo "busy, skipped: $name"; return 1; fi
   for k in "${KEEP_IN_WORK[@]}"; do find_args+=(! -name "$k"); done
+  mapfile -t entries < <(targets "$d" "${find_args[@]}")
+  ((${#entries[@]} > 0)) || { echo "nothing to clear: $name"; return 1; }
   if ((DRY)); then
-    mapfile -t entries < <(targets "$d" "${find_args[@]}")
     echo "dry-run: $name ${#entries[@]} folders, $(cd "$d" && du -scm /dev/null "${entries[@]}" 2>/dev/null | tail -1 | cut -f1) MB"
     return 0
   fi
@@ -136,32 +147,47 @@ targets() {
   return 0
 }
 
+# The runner folders on stdin, the one with the most to clear first. A busy runner is not measured.
+largest_first() {
+  local d k find_args=() entries
+  for k in "${KEEP_IN_WORK[@]}"; do find_args+=(! -name "$k"); done
+  while read -r d; do
+    entries=()
+    busy_in "$d" || mapfile -t entries < <(targets "$d" "${find_args[@]}")
+    printf '%s\t%s\n' "$(cd "$d" && nice -n 19 du -scm /dev/null "${entries[@]}" 2>/dev/null | tail -1 | cut -f1)" "$d"
+  done | sort -rn | cut -f2-
+}
+
 cmd_clean() {
   local d
   exec 9>/var/lock/runner-host-maint.lock
   flock -n 9 || { echo "another run is active"; exit 0; }
+  if draining; then log "clean: a drain runs, nothing to do"; exit 0; fi
   # A cleaner that was killed can leave these two behind.
   if ! ((DRY)); then
     for d in $(pgrep -f "^$ROOT/.*Runner\.Listener "); do [[ "$(ps -o stat= -p "$d")" != T* ]] || kill -CONT "$d"; done
     rm -rf --one-file-system -- "$ROOT"/.clean.*
   fi
-  if (($(used_mb) < OVER * 1024)); then echo "/ uses $(used_mb) MB, under the limit of $OVER GB: nothing to do"; exit 0; fi
+  if (($(used_mb) < OVER * 1024)); then log "clean: under the limit of $OVER GB, nothing to do. used_mb=$(used_mb)$(host_free)"; exit 0; fi
   trap 'resume; [[ -z "$TRASH" ]] || rm -rf --one-file-system -- "$TRASH"' EXIT
   trap 'exit 143' INT TERM HUP
   build_map
-  local dirs=() before after cleaned=0 skipped=0 failed=0 orphans=() rc
+  local dirs=() before after cleaned=0 skipped=0 failed=0 orphans=() names=() rc
   while read -r d; do [[ -n "$d" ]] && dirs+=("$d"); done < <(runner_dirs)
   if ((${#dirs[@]} > 0 && UNIT_COUNT == 0)); then
     echo "refusing: found ${#dirs[@]} runner folders and no runner services (is systemd up?)" >&2
     exit 3
   fi
   before="$(used_mb)"
+  if ((DOWN_TO > 0 && ${#dirs[@]} > 0)); then mapfile -t dirs < <(printf '%s\n' "${dirs[@]}" | largest_first); fi
   for d in "${dirs[@]}"; do
     [[ -z "$ONLY" || "$(basename "$d")" == "$ONLY" ]] || continue
     if [[ -z "${UNIT_FOR[$d]:-}" ]]; then orphans+=("$d"); continue; fi
+    if low_enough; then continue; fi
+    if draining; then log "a drain started: no more runners in this run"; break; fi
     clean_runner "$d" "${UNIT_FOR[$d]}"; rc=$?
     case "$rc" in
-      0) cleaned=$((cleaned + 1)) ;;
+      0) cleaned=$((cleaned + 1)); names+=("$(basename "$d")") ;;
       2) failed=1; break ;; # Do not touch another runner.
       *) skipped=$((skipped + 1)) ;;
     esac
@@ -175,7 +201,7 @@ cmd_clean() {
   # Package caches of the runner service account. A job may be using them, so skip
   # this step while any job runs. clean_runner covers a service with its own HOME.
   local h="/home/${RUNNER_SERVICE_USER:-actions}"
-  if [[ -d "$h" && -z "$ONLY" ]]; then
+  if [[ -d "$h" && -z "$ONLY" ]] && ! low_enough; then
     if any_busy; then echo "jobs running, caches kept"
     else run rm -rf "$h/.cache" "$h/.npm/_cacache" "$h/.bun/install/cache"; fi
   fi
@@ -186,7 +212,7 @@ cmd_clean() {
   run apt-get clean
   run fstrim / >/dev/null 2>&1
   after="$(used_mb)"
-  log "clean dry=$DRY cleaned=$cleaned skipped=$skipped not_back=$failed not_moved=$UNMOVED orphans=${#orphans[@]} freed_mb=$((before - after)) used_mb=$after"
+  log "clean dry=$DRY cleaned=$cleaned skipped=$skipped not_back=$failed not_moved=$UNMOVED orphans=${#orphans[@]} freed_mb=$((before - after)) before_mb=$before used_mb=$after$(host_free) runners=$(IFS=,; echo "${names[*]:-none}")"
   ((failed == 0)) || exit 4
   ((UNMOVED == 0)) || exit 5
 }
@@ -214,13 +240,13 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
-  sed 's/^Description=.*/Description=Clean idle GitHub Actions runners when the disk is over its limit/; s/ clean$/ clean --over 300/' \
+  sed 's/^Description=.*/Description=Clean idle GitHub Actions runners when the disk is over its limit/; s/ clean$/ clean --over 300 --down-to 270/' \
     /etc/systemd/system/runner-host-maint.service >/etc/systemd/system/runner-host-limit.service
   cat >/etc/systemd/system/runner-host-limit.timer <<'UNIT'
 [Unit]
 Description=Runner host cleanup when the disk is over its limit
 [Timer]
-OnCalendar=*-*-* 00/4:45:00
+OnCalendar=*-*-* *:05,35:00
 [Install]
 WantedBy=timers.target
 UNIT
@@ -238,6 +264,9 @@ main() {
       --over)
         [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "--over needs a number of GB" >&2; exit 2; }
         OVER="$2"; shift ;;
+      --down-to)
+        [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "--down-to needs a number of GB" >&2; exit 2; }
+        DOWN_TO="$2"; shift ;;
       --only) ONLY="${2:?--only needs the name of a runner folder}"; shift ;;
       --prune-orphans) PRUNE_ORPHANS=1 ;;
       --docker) DOCKER=1 ;;
@@ -245,12 +274,13 @@ main() {
     esac
     shift
   done
+  ((DOWN_TO == 0 || DOWN_TO < OVER)) || { echo "--down-to needs --over with a higher number" >&2; exit 2; }
   [[ -d "$ROOT" ]] || { echo "RUNNER_ROOT not found: $ROOT" >&2; exit 2; }
   case "$sub" in
     status) cmd_status ;;
     clean) cmd_clean ;;
     install-timer) cmd_install_timer ;;
-    *) echo "usage: $0 status | clean [--dry-run] [--prune-orphans] [--docker] [--over GB] [--only RUNNER] | install-timer" >&2; exit 2 ;;
+    *) echo "usage: $0 status | clean [--dry-run] [--prune-orphans] [--docker] [--over GB [--down-to GB]] [--only RUNNER] | install-timer" >&2; exit 2 ;;
   esac
 }
 main "$@"
