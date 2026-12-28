@@ -88,12 +88,13 @@ cmd_check() {
   # Match in bash. `grep -q` closes the pipe early, and with pipefail that reads as "no rule".
   rules=$("$TS" serve status 2>&1 || true)
   if [[ "$rules" == *":$PORT"* ]]; then ok "tailscale serve exposes :$PORT"; else bad "tailscale serve has no :$PORT rule (run: cliproxy-hub serve)"; fi
-  # A URL line opens each rule. Funnel puts that URL on the public internet.
+  # A URL line opens each rule. Funnel puts that URL on the public internet. A TCP rule has
+  # `|-- ` before its URL, and so have its address lines, but those have no `(`.
   while read -r url; do
     kind=https; [[ "$url" != tcp:* ]] || kind=tcp
     [[ "$url" =~ :([0-9]+)$ ]] && port="${BASH_REMATCH[1]}" || port=443
     bad "the hub is on the public internet at $url (run: tailscale funnel --$kind=$port off)"
-  done < <(awk -v hub=":$PORT" '/^[a-z]+:\/\// { url = /Funnel on/ ? $1 : "" } url && /^\|--/ && $NF ~ hub "(/|$)" { print url }' <<< "$rules")
+  done < <(awk -v hub=":$PORT" '/^(\|-- )?[a-z]+:\/\/[^ ]+ \(/ { url = /Funnel on/ ? ($1 == "|--" ? $2 : $1) : "" } url && /^\|--/ && $NF ~ hub "(/|$)" { print url }' <<< "$rules")
 
   # On battery, macOS ignores `caffeinate -s`, but a caffeinate with no end still stops idle sleep.
   power=$(pmset -g 2>/dev/null; pmset -g assertions 2>/dev/null) || true

@@ -41,8 +41,13 @@ check "Funnel to the hub is reported" yes "public internet at https://hub.exampl
 { rule 8317 'tailnet only' 8317; rule 443 'Funnel on' 8317/v1 | sed 's/:443 / /'; rule 8443 'Funnel on' 8317; } > "$TMP/serve"
 check "Funnel on the default port has no port in its URL" yes "https://hub.example.ts.net (run: tailscale funnel --https=443 off)"
 check "a second Funnel rule has its own line" yes "https://hub.example.ts.net:8443 (run: tailscale funnel --https=8443 off)"
-{ rule 8317 'tailnet only' 8317; printf 'tcp://hub.example.ts.net:10000 (Funnel on)\n|--> tcp://127.0.0.1:8317\n'; } > "$TMP/serve"
+tcp() { printf '|-- tcp://hub.example.ts.net:10000 (%s)\n|-- tcp://192.0.2.1:10000\n|-- tcp://[2001:db8::1]:10000\n|--> tcp://127.0.0.1:%s\n\n' "$1" "$2"; }
+{ rule 8317 'tailnet only' 8317; tcp 'Funnel on' 8317; } > "$TMP/serve"
 check "a TCP Funnel is reported" yes "tcp://hub.example.ts.net:10000 (run: tailscale funnel --tcp=10000 off)"
+{ rule 8317 'tailnet only' 8317; tcp 'TLS terminated, Funnel on' 8317; } > "$TMP/serve"
+check "a TCP Funnel that ends TLS is reported" yes "public internet at tcp://hub.example.ts.net:10000"
+{ rule 8317 'tailnet only' 8317; rule 8443 'Funnel on' 9000; tcp 'tailnet only' 8317; } > "$TMP/serve"
+check "a tailnet TCP rule after a Funnel is not public" no "public internet"
 { rule 8317 'tailnet only' 8317; rule 8443 'Funnel on' 9000; } > "$TMP/serve"
 check "Funnel to another service is not the hub" no "public internet"
 
