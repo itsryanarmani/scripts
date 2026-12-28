@@ -213,6 +213,7 @@ Run `runner-host-maint.sh` on the host, as root:
 ./runner-host-maint.sh clean                  # do it
 ./runner-host-maint.sh clean --over 340       # do it only when / holds 340 GB or more
 ./runner-host-maint.sh clean --over 340 --down-to 310   # largest idle runners first, stop below 310 GB
+./runner-host-maint.sh clean --checkouts --over 340 --down-to 310   # first clear old build output
 ./runner-host-maint.sh install-timer          # "clean" at 04:15, the line above every 30 minutes
 ```
 
@@ -240,6 +241,12 @@ A run with `--down-to` that clears less than 5 GB in the runner folders and miss
 in that line. The rest of the disk is then in busy runners or outside the lists of `clean`. The runners that it cleaned
 rest for 6 hours, so their jobs do not start with empty caches every 30 minutes. A plain `clean`
 ignores the rest. A folder that could not move or go gives a log line and exit code 5. `HOST DISK LOW` means that the Windows disk has less than 80 GB free.
+
+With `--checkouts`, a run first clears old build output, also when the disk is under the limit. It takes only the files
+that git does not track in a job checkout, such as `node_modules` and `.next`. The next `actions/checkout` deletes them
+anyway. The runner must have ended its last job 30 minutes ago, or 6 hours ago when that job failed. One run clears
+5 runners at most, and the log names them after `checkouts=`. `.git` and all caches stay. Do not use the option on a host
+where a workflow sets `clean: false`, or where a job reads files that an earlier job left in the checkout.
 
 A run with `--down-to` that still misses its target then clears the Bun stores (`<runner>/bun-cache`), one runner at
 a time, until it reaches the target. It skips a busy runner and a store that a process still uses. The store and an

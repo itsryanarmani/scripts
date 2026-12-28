@@ -42,6 +42,31 @@
 #   store-link   a job plants a link in the trash      the target of the link keeps its owner
 #   store-mode   the store has a group and mode         the new folder has the same
 #   store-dead a runner does not come back               exit 4, no other store goes
+#   co         --checkouts, the disk is under the limit  what git does not track goes; .git, tracked files, _temp,
+#                                                       _tool and the home stay, and the log names the runner
+#   co-off     the same without --checkouts, or a dry run    nothing goes
+#   co-young   the last job ended 29 minutes ago        nothing goes
+#   co-no-log  the end of the last job is not known     nothing goes
+#   co-failed  the last job failed                      nothing goes for 6 hours
+#   co-busy, co-late  a job runs, or starts in the pause    nothing goes
+#   co-job     a job starts while the files are deleted    its new files stay
+#   co-link    a link that git does not track           the link goes, its target stays
+#   co-swap    a folder becomes a link in the pause     the target of the link keeps its files, exit 5
+#   co-config  the checkout names a program or a folder    the program does not run, the folder keeps its files
+#   co-names   names with a space, a dash, a new line   the first two go, the last one stays
+#   co-program a folder name holds a command for sed    the command does not run
+#   co-space   a name is ".git" or "apps" with a space at its end    the real .git and apps stay
+#   co-hang    git waits for ever for its config        that runner stays, the next one is cleared
+#   co-stopped git stops itself during the pause        the listener runs again within seconds
+#   co-stopped-many  the same with 6 checkouts          the same, they share one time limit
+#   co-slow    many files, and each move is slow        the pause ends, exit 0, the next run takes the rest
+#   co-moved-stopped  the move stops itself             the same
+#   co-died    the log has no result, the job died      nothing goes for 6 hours
+#   co-rooted  root owns a folder in the checkout       exit 5, and the next run leaves the runner alone
+#   co-max     7 runners are ready                      5 go in the first run, 2 in the next
+#   co-dead    a runner does not come back              exit 4, the next runner stays
+#   co-drain   a drain starts during this step          the next runner stays
+#   co-over    the disk is also over the limit          both steps run, and only the second counts for the rest
 #   host-low   the Windows disk has little space        the log line says so
 #   options    --down-to without a higher --over        exit 2, nothing goes
 set -uo pipefail
@@ -231,6 +256,88 @@ only_stores few; chmod 2775 "$t/root/few/bun-cache"
 printf '#!/bin/sh\nexit 1\n' >"$t/bin/perl"; chmod +x "$t/bin/perl"; clean --over 90 --down-to 75; rm "$t/bin/perl"
 check store-swap '[[ $rc == 5 ]] && whole few && grep -q "could not move: few/bun-cache" $t/log'
 clean --over 90 --down-to 75; check store-mode '! whole few && [[ "$(stat -c %U:%G:%a $t/root/few/bun-cache)" == "nobody:$(id -gn nobody):2775" ]]'
+
+# A runner with a real git checkout. The last job ended <minutes> ago with <result>.
+checkout() { # <name> [minutes] [result]
+  local c="$t/root/$1/_work/app/app"
+  [[ -d "$t/root/$1" ]] || runner "$1"
+  mkdir -p "$c/apps/web"; echo 'node_modules' >"$c/.gitignore"; echo 1 >"$c/apps/web/page"
+  (cd "$c" && { [[ -d .git ]] || git init -q; } && git add -A && git -c user.name=x -c user.email=x@x commit -qm x)
+  mkdir -p "$c/node_modules/a" "$c/apps/web"/{node_modules/b,.next/cache}; touch "$c/node_modules/a/f" "$c/apps/web/node_modules/b/f" "$c/apps/web/.next/cache/f"
+  echo "[x INFO JobRunner] Job result after all job steps finish: ${3:-Succeeded}" >"$t/root/$1/_diag/Worker_1.log"
+  touch -d "${2:-31} minutes ago" "$t/root/$1/_diag/Worker_1.log"; chown -R nobody: "$t/root/$1"
+}
+built() { [[ -e "$t/root/$1/_work/app/app/node_modules/a/f" && -e "$t/root/$1/_work/app/app/apps/web/.next/cache/f" ]]; }
+bare() { local c="$t/root/$1/_work/app/app"; [[ ! -e "$c/node_modules" && ! -e "$c/apps/web/node_modules" && ! -e "$c/apps/web/.next" && -s "$c/apps/web/page" && -s "$c/.git/index" ]]; }
+under() { clean --checkouts --over 1000000 "$@"; }
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
+fresh; rm -rf "$t/state"; checkout one; sleep 0.3
+clean --over 1000000; check co-off '[[ $rc == 0 ]] && built one'
+under --dry-run; check co-dry-run '[[ $rc == 0 && ! -e $t/paused ]] && built one && tail -1 $t/log | grep -q "checkouts=one "'
+under; check co '[[ $rc == 0 && -d $t/root/one/_work/_tool && -d $t/root/one/_work/_temp && ! -e $t/state/one ]] && bare one && full one && runs one && tail -1 $t/log | grep -qE "under the limit.* checkouts=one checkouts_mb=[0-9]+ runners=none$"'
+n=$(wc -l <"$t/paused"); under; check co-again '[[ $rc == 0 && $(wc -l <$t/paused) == "$n" ]] && tail -1 $t/log | grep -q "checkouts=none "'
+fresh; checkout young 29; checkout nolog; rm "$t/root/nolog/_diag/Worker_1.log"; checkout failed 359 Failed; checkout late; runner busy busy; checkout busy; sleep 0.3
+under; check co-young '[[ $rc == 0 ]] && built young'; check co-no-log 'built nolog'; check co-failed 'built failed'; check co-busy 'built busy'; check co-late 'built late && runs late'
+touch -d '361 minutes ago' "$t/root/failed/_diag/Worker_1.log"; under; check co-failed-old 'bare failed'
+fresh; checkout job; c="$t/root/job/_work/app/app"; sleep 0.3
+cat >"$t/bin/rm" <<S
+#!/bin/bash
+# The job starts here: the listener runs again and the old files are not deleted yet.
+[[ "\$*" == *--one-file-system*/.clean.* && -d "\${*: -1}/old/1" ]] && runuser -u nobody -- mkdir -p "$c/node_modules/new"
+exec /usr/bin/rm "\$@"
+S
+chmod +x "$t/bin/rm"; under; rm "$t/bin/rm"; check co-job '[[ $rc == 0 && -d $c/node_modules/new && ! -e $c/node_modules/a && ! -e $c/apps/web/.next ]]'
+fresh; checkout link; c="$t/root/link/_work/app/app"; ln -s "$t/outside" "$c/out"; ln -s "$t/outside/install" "$c/apps/out"
+odd="$c/new"$'\n'line; touch "$c/-dash" "$c/a space" "$odd"; chown -Rh nobody: "$c"; sleep 0.3
+under; check co-link '[[ $rc == 0 && ! -L $c/out && ! -L $c/apps/out && -d $t/outside/install/cache/keep ]] && bare link'
+check co-names '[[ ! -e $c/-dash && ! -e "$c/a space" && -e "$odd" ]]'
+fresh; checkout swap; c="$t/root/swap/_work/app/app"; mkdir -p "$t/prey/web/.next/cache"; touch "$t/prey/web/.next/cache/f"; chown -R nobody: "$t/prey"; sleep 0.3
+cat >"$t/bin/git" <<S
+#!/bin/bash
+/usr/bin/git "\$@"
+[[ "\$(ps -o stat= -p "\$(/usr/bin/pgrep -f "^$t/root/swap/bin/Runner.Listener")")" != T* || -L apps ]] || { mv apps old-apps; ln -s "$t/prey" apps; }
+S
+chmod +x "$t/bin/git"; under; rm "$t/bin/git"
+check co-swap '[[ $rc == 5 && -L $c/apps && -e $t/prey/web/.next/cache/f && ! -e $c/node_modules ]] && runs swap && grep -q "could not move: swap/_work/app/app/apps/web/.next" $t/log'
+fresh; checkout prog; checkout tree; checkout gitlink; c="$t/root/prog/_work/app/app"
+printf '#!/bin/sh\ntouch %s/ran\n' "$t/root/prog" >"$t/root/prog/prog"; chmod +x "$t/root/prog/prog"; git -C "$c" config core.fsmonitor "$t/root/prog/prog"
+git -C "$t/root/tree/_work/app/app" config core.worktree "$t/prey"
+mv "$t/root/gitlink/_work/app/app/.git" "$t/root/gitlink/g"; ln -s "$t/root/gitlink/g" "$t/root/gitlink/_work/app/app/.git"; sleep 0.3
+under; check co-config '[[ $rc == 0 && ! -e $t/root/prog/ran && -e $t/prey/web/.next/cache/f ]] && bare prog && bare tree && built gitlink'
+fresh; checkout evil; c="$t/root/evil/_work/x/y|e;#"; mkdir -p "$c"; touch "$c/file" "$c/;id >\$(printf \"\\057\")tmp\$(printf \"\\057\")pwned"
+(cd "$c" && git init -q && git add file); c="$t/root/evil/_work/app/app"; touch "$c/apps " "$c/.git "; chown -R nobody: "$t/root/evil"; rm -f /tmp/pwned; sleep 0.3
+under --dry-run; check co-program-dry-run '[[ $rc == 0 && ! -e /tmp/pwned ]]'
+under; check co-program '[[ $rc == 0 && ! -e /tmp/pwned && -z "$(find "$t/root/evil/_work/x" -name ";id*")" ]]'
+check co-space 'bare evil && [[ ! -e "$c/apps " && ! -e "$c/.git " ]]'
+fresh; checkout hang; checkout next; mkfifo "$t/root/hang/fifo"; git -C "$t/root/hang/_work/app/app" config include.path "$t/root/hang/fifo"; sleep 0.3
+under; check co-hang '[[ $rc == 0 ]] && built hang && bare next && runs hang'
+stops() { # <program> <runner>: it stops itself while the listener is paused
+  printf '#!/bin/bash\n[[ "$(ps -o stat= -p "$(/usr/bin/pgrep -f "^%s/bin/Runner.Listener")")" != T* ]] || kill -STOP $$\nexec /usr/bin/%s "$@"\n' "$t/root/$2" "$1" >"$t/bin/$1"; chmod +x "$t/bin/$1"
+}
+fresh; checkout still; stops git still; sleep 0.3; SECONDS=0
+under; rm "$t/bin/git"; check co-stopped '((SECONDS < 20)) && built still && runs still'
+fresh; checkout still; for x in 1 2 3 4 5; do cp -a "$t/root/still/_work/app/app" "$t/root/still/_work/app/app$x"; done; stops git still; sleep 0.3; SECONDS=0
+under; rm "$t/bin/git"; check co-stopped-many '((rc == 0 && SECONDS < 20)) && built still && runs still'
+fresh; checkout slow; c="$t/root/slow/_work/app/app"; touch "$c"/z{1..6}; chown -R nobody: "$c"; printf '#!/bin/sh\nsleep 4; exec /usr/bin/mv "$@"\n' >"$t/bin/mv"; chmod +x "$t/bin/mv"; sleep 0.3; SECONDS=0
+under; rm "$t/bin/mv"; check co-slow '((rc == 0 && SECONDS < 25)) && runs slow && [[ -e $c/z6 ]] && ! built slow && grep -q "a long pause, the next run takes the rest: slow" $t/log'
+under; check co-slow-next '[[ $rc == 0 && ! -e $c/z6 ]] && bare slow'
+fresh; rm -rf "$t/state"; checkout still; stops mv still; sleep 0.3; SECONDS=0
+under; rm "$t/bin/mv"; check co-moved-stopped '((rc == 5 && SECONDS < 35)) && built still && runs still'
+fresh; checkout died 359; echo x >"$t/root/died/_diag/Worker_1.log"; touch -d '359 minutes ago' "$t/root/died/_diag/Worker_1.log"; sleep 0.3
+under; check co-died '[[ $rc == 0 ]] && built died'
+fresh; rm -rf "$t/state"; checkout part; c="$t/root/part/_work/app/app"; mkdir -p "$c/dist/x"; chown root "$c/dist"; sleep 0.3
+clean --checkouts --over 1000000 --down-to 1; check co-rooted '[[ $rc == 5 && -d $c/dist/x ]] && bare part && runs part'
+n=$(wc -l <"$t/paused"); clean --checkouts --over 1000000 --down-to 1; check co-rooted-next '[[ $rc == 0 && $(wc -l <$t/paused) == "$n" ]]'
+fresh; for x in 1 2 3 4 5 6 7; do checkout r$x; done; sleep 0.3
+under; check co-max '[[ $rc == 0 ]] && bare r5 && built r6 && built r7 && tail -1 $t/log | grep -q "checkouts=r1,r2,r3,r4,r5 "'
+under; check co-max-next 'bare r6 && bare r7'
+fresh; checkout dead; touch "$t/root/dead/.dies"; checkout next; sleep 0.3
+under; check co-dead '[[ $rc == 4 ]] && built next && tail -1 $t/log | grep -q "not back"'
+fresh; checkout begin; checkout next; sleep 0.3
+under; rm -f "$t/drain"; check co-drain '[[ $rc == 0 ]] && bare begin && built next && runs begin && tail -1 $t/log | grep -q "a drain started"'
+fresh; rm -rf "$t/state"; checkout few; head -c 20M /dev/zero >"$t/root/few/_work/app/app/node_modules/a/f"; chown -R nobody: "$t/root/few"; runner hot busy; fill hot 100; touch "$t/scale"; sleep 0.3
+clean --checkouts --over 90 --down-to 75; rm -f "$t/scale"
+check co-over '[[ $rc == 0 && ! -e $t/root/few/_work/app && -e $t/state/few ]] && tail -1 $t/log | grep -qE "cleared_mb=[0-9]{1,4} .*checkouts=few checkouts_mb=[0-9]{5} target not reachable runners=few$"'
 only_stores few; mkdir -m 700 "$t/prize"
 runuser -u nobody -- perl -e 'while (1) { for (glob "$ARGV[0]/.clean.*") { symlink $ARGV[1], "$_/old/$ARGV[2]" } }' "$t/root" "$t/prize" "${LINK:-1}" & disown -a
 for x in 1 2 3 4 5 6; do rm -rf "$t/state"; store few 6; clean --over 90 --down-to 75; done; pkill -f "^perl -e while"
