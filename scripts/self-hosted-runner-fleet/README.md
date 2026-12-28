@@ -239,7 +239,7 @@ and the cleaned runners. Each name there is one cold start. A run that does noth
 A run with `--down-to` that clears less than 5 GB in the runner folders and misses its target writes "target not reachable"
 in that line. The rest of the disk is then in busy runners or outside the lists of `clean`. The runners that it cleaned
 rest for 6 hours, so their jobs do not start with empty caches every 30 minutes. A plain `clean`
-ignores the rest. `HOST DISK LOW` means that the Windows disk has less than 80 GB free.
+ignores the rest. A folder that could not move or go gives a log line and exit code 5. `HOST DISK LOW` means that the Windows disk has less than 80 GB free.
 
 A runner folder is a folder with a `.runner` or `config.sh` file. One with no service is
 listed as an orphan. `--prune-orphans` deletes it. `clean` refuses to run when it finds

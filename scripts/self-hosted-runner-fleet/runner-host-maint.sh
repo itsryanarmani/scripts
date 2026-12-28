@@ -138,7 +138,11 @@ clean_runner() {
     log "NOT BACK: $name ($unit) after its cleanup"; return 2
   fi
   chmod 700 "$trash"; k="$(du -sm "$trash" | cut -f1)"
-  rm -rf --one-file-system -- "${trash:?}" && CLEARED_MB=$((CLEARED_MB + ${k:-0})); TRASH=''
+  if ! rm -rf --one-file-system -- "${trash:?}"; then
+    log "could not delete all: $name"; UNMOVED=$((UNMOVED + 1))
+    k=$((${k:-0} - $(du -sm "$trash" 2>/dev/null | cut -f1)))
+  fi
+  CLEARED_MB=$((CLEARED_MB + ${k:-0})); TRASH=''
   old_logs "$d"
   ((moved > 0)) || return 1
   return 0
@@ -235,7 +239,9 @@ cmd_clean() {
   else clean_host; fi
   after="$(used_mb)"
   # Count what this run cleared. The change in used space also holds what the jobs wrote.
-  if ((DOWN_TO > 0 && !DRY && !drain && !failed && !UNMOVED && CLEARED_MB < MIN_GAIN_MB)) && ! low_enough; then
+  # A runner with a folder that cannot move rests too: a person must fix it, and an early retry
+  # would only empty its other caches again.
+  if ((DOWN_TO > 0 && !DRY && !drain && !failed && CLEARED_MB < MIN_GAIN_MB)) && ! low_enough; then
     note=" target not reachable"
     ((${#names[@]} == 0)) || { mkdir -p "$STATE" && (cd "$STATE" && touch -- "${names[@]}"); } || log "could not save the rest in $STATE"
   fi

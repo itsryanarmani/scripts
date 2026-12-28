@@ -25,7 +25,8 @@
 #   rest       a run clears 2 and misses the target    the log says so, and the runner rests for 6 hours,
 #                                                       but not in a plain clean
 #   rest-dead  such a run stops at a dead runner        nothing rests
-#   rest-unmoved  such a run could not move a folder    nothing rests, so the next run tries again
+#   rest-unmoved  such a run could not move a folder    exit 5, and the cleaned runners rest
+#   rest-undeleted  a delete ends with an error         exit 5, and only what is gone counts
 #   gain       a run clears 20 and misses the target    the runner does not rest
 #   host-low   the Windows disk has little space        the log line says so
 #   options    --down-to without a higher --over        exit 2, nothing goes
@@ -166,7 +167,15 @@ clean --over 90 --down-to 75
 check rest-dead '[[ $rc == 4 && ! -e $t/state/few ]] && ! full few && ! tail -1 $t/log | grep -q "not reachable"'
 
 fresh; runner few; fill few 2; chown root "$t/root/few/home/.npm/_cacache"; runner hot busy; fill hot 100; touch "$t/scale"; sleep 0.3
-clean --over 90 --down-to 75; check rest-unmoved '[[ $rc == 5 && ! -e $t/state/few ]] && ! full few'
+clean --over 90 --down-to 75; check rest-unmoved '[[ $rc == 5 && -e $t/state/few ]] && ! full few'
+chown -R nobody "$t/root/few"; rm -r "$t/state"; fill few 20; head -c 6M /dev/zero >"$t/root/few/_work/app/goes"
+cat >"$t/bin/rm" <<'S'
+#!/bin/bash
+[[ "$*" == *--one-file-system*/.clean.* && -d "${*: -1}/old" ]] || exec /usr/bin/rm "$@"
+find "${*: -1}" -name goes -delete; exit 1
+S
+chmod +x "$t/bin/rm"; clean --over 90 --down-to 75; rm "$t/bin/rm"; m="$(field cleared_mb)"
+check rest-undeleted '((rc == 5 && m >= 6144 && m < 10240)) && grep -q "could not delete all: few" $t/log'
 rm -f "$t/scale"
 fresh; runner stuck; rm -r "$t/root/stuck/_work"/{app,_temp}; chown root "$t/root/stuck/home"{,/.bun/install,/.npm}; sleep 0.3
 clean; check stuck '[[ $rc == 5 ]] && [[ -d $t/root/stuck/home/.cache/x ]] && runs stuck && tail -1 $t/log | grep -q "cleaned=0 .* runners=none$"'
