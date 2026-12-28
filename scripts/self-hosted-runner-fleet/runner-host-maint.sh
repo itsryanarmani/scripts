@@ -24,6 +24,8 @@
 # it starts with the idle runner that holds the most and stops when / holds less than that.
 # When such a run clears less than 5 GB in the runner folders and misses the target, its log line says "target not
 # reachable", and the next runs with --down-to leave the runners that it cleaned alone for 6 hours.
+# If caches and job folders are not enough, it then clears the Bun stores (<runner>/bun-cache), one runner at
+# a time. Such a runner also stays alone for 6 hours. A clean without --down-to never clears a store.
 # While a drain of the host runs, "clean" does nothing. A drain renews the file /run/dell-drain
 # each minute, so a file older than 20 minutes is left over.
 # Each run writes one line to the log: used space before and after, and the cleaned runners.
@@ -41,7 +43,7 @@ STATE="${RUNNER_MAINT_STATE:-/var/lib/runner-host-maint}" # One empty file for e
 HOST_DISK="${RUNNER_HOST_DISK:-/mnt/c}" # On WSL2: the Windows disk that holds the virtual disk file.
 KEEP_IN_WORK=(_tool _actions _update)
 HOME_CACHES=(.cache .npm/_cacache .bun/install/cache)
-DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 DOWN_TO=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0 DRY_MB=0 CLEARED_MB=0
+DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 DOWN_TO=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0 DRY_MB=0 CLEARED_MB=0 STORES=0
 REST_MIN=360 MIN_GAIN_MB=5120 HOST_LOW_MB=81920
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG" 2>/dev/null; }
@@ -51,6 +53,7 @@ draining() { [[ -n "$(find "$DRAIN_MARK" -mmin -20 2>/dev/null)" ]]; }
 # A dry run deletes nothing, so it counts what it would have deleted.
 low_enough() { ((DOWN_TO > 0 && $(used_mb) - DRY_MB < DOWN_TO * 1024)); }
 rests() { ((DOWN_TO > 0)) && [[ -n "$(find "$STATE/$(basename "$1")" -mmin "-$REST_MIN" 2>/dev/null)" ]]; }
+rest() { { mkdir -p "$STATE" && (cd "$STATE" && touch -- "$@"); } || log "could not save the rest in $STATE"; }
 nothing_to_do() { local mb; mb="$(used_mb)"; log "clean: $1, nothing to do. before_mb=$mb used_mb=$mb$(host_free) runners=none"; exit 0; }
 real() { readlink -f -- "$1" 2>/dev/null || printf '%s' "$1"; }
 is_runner_dir() { [[ -f "$1/.runner" || -f "$1/config.sh" ]]; }
@@ -118,21 +121,31 @@ clean_runner() {
   trash="$(mktemp -d "$ROOT/.clean.XXXXXX")" || return 1
   PAUSED="$listener" TRASH="$trash"
   chmod 711 "$trash" && install -d -o "$user" "$trash/old" || return 1
+  # The user makes this folder too: as root, a link that a job puts there would give it any folder.
+  if ((STORES)) && ! runuser -u "$user" -- bash -c 'mkdir "$2" && chgrp --reference="$1" "$2" && chmod --reference="$1" "$2"' _ "$d/bun-cache" "$trash/old/1" 2>/dev/null; then
+    PAUSED=''; rm -rf --one-file-system -- "${trash:?}"; TRASH=''
+    log "could not prepare an empty store: $name"; return 1
+  fi
   # A move to another disk is a slow copy, so it must not happen during the pause.
   if [[ "$(stat -c %d "$d" "$d/_work" "$d/home" "$trash" 2>/dev/null | sort -u | wc -l)" != 1 ]]; then
     PAUSED=''; rm -rf -- "${trash:?}"; TRASH=''
     log "on another disk, skipped: $name"; return 1
   fi
-  if ! kill -STOP "$listener" || busy "$d" "$listener"; then
+  if ! kill -STOP "$listener" || ! stopped "$listener" || busy "$d" "$listener"; then
     resume; rm -rf -- "${trash:?}"; TRASH=''
     echo "got a job, skipped: $name"; return 1
   fi
+  if ((STORES)) && in_use "$d/bun-cache"; then
+    resume; rm -rf -- "${trash:?}"; TRASH=''
+    echo "store in use, skipped: $name"; return 1
+  fi
   k=0 moved=0
   while read -r entry; do
-    k=$((k + 1)); runuser -u "$user" -- mv -T -- "$d/$entry" "$trash/old/$k" 2>/dev/null &&
+    k=$((k + 1)); move "$user" "$d/$entry" "$trash/old/$k" 2>/dev/null &&
       moved=$((moved + 1)) || { log "could not move: $name/$entry"; UNMOVED=$((UNMOVED + 1)); }
   done < <(targets "$d" "${find_args[@]}")
   resume
+  ((!STORES || moved == 0)) || rest "$name" # At once, so that a run that stops here does not lose it.
   sleep 1
   if ! systemctl is-active --quiet "$unit" || [[ "$(ps -o stat= -p "$listener")" != [SR]* ]]; then
     log "NOT BACK: $name ($unit) after its cleanup"; return 2
@@ -152,10 +165,23 @@ clean_runner() {
 busy() { busy_in "$1" || pgrep -P "$2" >/dev/null 2>&1; }
 # Only for a runner that is idle, and after a clean only when it is back.
 old_logs() { find "$1/_diag" -type f -mtime +7 -delete 2>/dev/null; }
+in_use() { [[ -n "$(find /proc/[0-9]*/{cwd,exe,fd,map_files} -maxdepth 1 \( -lname "$1" -o -lname "$1/*" \) -print -quit 2>/dev/null)" ]]; }
+# Other paths link to a store, so it must never be missing. It changes places with the empty folder in one
+# step (renameat2 with RENAME_EXCHANGE). This mv has no option for that.
+move() {
+  if ((!STORES)); then runuser -u "$1" -- mv -T -- "$2" "$3"; return; fi
+  runuser -u "$1" -- perl -e 'exit(syscall(`uname -m` =~ /x86_64/ ? 316 : 276, -100, $ARGV[0], -100, $ARGV[1], 2) ? 1 : 0)' "$2" "$3"
+}
+# The signal needs a moment. Before that, the listener could still take a job after the look at its children.
+stopped() { local i; for i in {1..40}; do [[ "$(ps -o stat= -p "$1")" != T* ]] || return 0; sleep 0.05; done; return 1; }
 resume() { [[ -z "$PAUSED" ]] || kill -CONT "$PAUSED" 2>/dev/null; PAUSED=''; }
-# What to clear, relative to the runner folder: a fixed list of caches, and _work but for the kept names.
+# What to clear, relative to the runner folder: with STORES only the Bun store, else a fixed list of caches, and _work but for the kept names.
 targets() {
   local d="$1" k; shift
+  if ((STORES)); then
+    [[ ! -L "$d/bun-cache" && -n "$(ls -A "$d/bun-cache" 2>/dev/null)" ]] && echo bun-cache
+    return 0
+  fi
   [[ -L "$d/_work" || ! -d "$d/_work" ]] || find "$d/_work" -mindepth 1 -maxdepth 1 "$@" -printf '_work/%f\n'
   for k in "${HOME_CACHES[@]}"; do
     [[ -d "$d/home/$k" && "$(real "$d/home/$k")" == "$d/home/$k" ]] && echo "home/$k"
@@ -197,6 +223,9 @@ clean_host() {
   run fstrim / >/dev/null 2>&1
 }
 
+# Sets the variable of cmd_clean, so that the end of the run knows it too.
+drain_now() { draining || return 1; drain=1; log "a drain started: this run stops here"; return 0; }
+
 cmd_clean() {
   local d
   exec 9>/var/lock/runner-host-maint.lock
@@ -212,7 +241,7 @@ cmd_clean() {
   trap 'resume; [[ -z "$TRASH" ]] || rm -rf --one-file-system -- "$TRASH"' EXIT
   trap 'exit 143' INT TERM HUP
   build_map
-  local dirs=() before after cleaned=0 skipped=0 failed=0 drain=0 resting=0 orphans=() names=() rc note=""
+  local dirs=() before after cleaned=0 skipped=0 failed=0 drain=0 resting=0 orphans=() names=() stores=() rc note=""
   while read -r d; do [[ -n "$d" ]] && dirs+=("$d"); done < <(runner_dirs)
   if ((${#dirs[@]} > 0 && UNIT_COUNT == 0)); then
     echo "refusing: found ${#dirs[@]} runner folders and no runner services (is systemd up?)" >&2
@@ -237,15 +266,25 @@ cmd_clean() {
   if draining; then drain=1; fi
   if ((drain)); then log "a drain started: this run stops here"
   else clean_host; fi
+  # The stores come last, because the next job of such a runner must download its packages again.
+  STORES=1
+  for d in "${dirs[@]}"; do
+    if ((DOWN_TO == 0 || drain || failed)) || low_enough; then break; fi
+    [[ -z "$ONLY" || "$(basename "$d")" == "$ONLY" ]] && [[ -n "${UNIT_FOR[$d]:-}" ]] && ! rests "$d" || continue
+    if drain_now; then break; fi
+    clean_runner "$d" "${UNIT_FOR[$d]}"; rc=$?
+    case "$rc" in 0) stores+=("$(basename "$d")") ;; 2) failed=1 ;; esac
+    if drain_now; then break; fi
+  done
   after="$(used_mb)"
   # Count what this run cleared. The change in used space also holds what the jobs wrote.
   # A runner with a folder that cannot move rests too: a person must fix it, and an early retry
   # would only empty its other caches again.
   if ((DOWN_TO > 0 && !DRY && !drain && !failed && CLEARED_MB < MIN_GAIN_MB)) && ! low_enough; then
     note=" target not reachable"
-    ((${#names[@]} == 0)) || { mkdir -p "$STATE" && (cd "$STATE" && touch -- "${names[@]}"); } || log "could not save the rest in $STATE"
+    ((${#names[@]} == 0)) || rest "${names[@]}"
   fi
-  log "clean dry=$DRY cleaned=$cleaned skipped=$skipped not_back=$failed not_moved=$UNMOVED orphans=${#orphans[@]} freed_mb=$((before - after)) before_mb=$before used_mb=$after$(host_free) resting=$resting cleared_mb=$CLEARED_MB$note runners=$(IFS=,; echo "${names[*]:-none}")"
+  log "clean dry=$DRY cleaned=$cleaned skipped=$skipped not_back=$failed not_moved=$UNMOVED orphans=${#orphans[@]} freed_mb=$((before - after)) before_mb=$before used_mb=$after$(host_free) resting=$resting cleared_mb=$CLEARED_MB stores=$(IFS=,; echo "${stores[*]:-none}")$note runners=$(IFS=,; echo "${names[*]:-none}")"
   ((failed == 0)) || exit 4
   ((UNMOVED == 0)) || exit 5
 }

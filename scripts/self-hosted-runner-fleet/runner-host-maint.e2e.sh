@@ -28,6 +28,20 @@
 #   rest-unmoved  such a run could not move a folder    exit 5, and the cleaned runners rest
 #   rest-undeleted  a delete ends with an error         exit 5, and only what is gone counts
 #   gain       a run clears 20 and misses the target    the runner does not rest
+#   store      caches do not reach the target           the store goes last, an empty one is there, the runner rests
+#   store-job  a job starts while the store is deleted  the job can write, and its files stay
+#   store-late a job starts during the pause            its store stays whole
+#   store-used a process still uses a store             its store stays whole
+#   store-runs a program runs from a store             its store stays whole
+#   store-rest the next run also misses the target      the new store stays
+#   store-enough, store-daily  the target is reached, or no --down-to    no store goes
+#   store-drain  a drain starts during this step       no other store goes, and the log says so
+#   store-drain-first  it starts just before this step  no store goes
+#   store-drain-last  it starts at the last store      no "not reachable"
+#   store-swap   the swap does not work                the store stays whole, exit 5
+#   store-link   a job plants a link in the trash      the target of the link keeps its owner
+#   store-mode   the store has a group and mode         the new folder has the same
+#   store-dead a runner does not come back               exit 4, no other store goes
 #   host-low   the Windows disk has little space        the log line says so
 #   options    --down-to without a higher --over        exit 2, nothing goes
 set -uo pipefail
@@ -58,6 +72,7 @@ if [[ "\$1" == -P && "\$(ps -o stat= -p "\$2")" == T* ]]; then
   case "\$(ps -o args= -p "\$2")" in
     */late/*) echo child; exit 0 ;;
     */begin/*) touch "$t/drain" ;;
+    */zapped/*) touch "$t/root/zapped/.off" ;;
     */killed/*) kill -TERM "\$PPID"; sleep 1 ;;
   esac
 fi
@@ -80,7 +95,7 @@ runner() { # <name> [busy]
   local d="$t/root/$1"
   mkdir -p "$d"/{_work/{app,_tool,_temp},home/{.cache/x,.npm/_cacache/x,.config},_diag}; touch "$d/.runner" "$d/home/.config/keep"
   if [[ "$1" == linked ]]; then ln -s "$t/outside" "$d/home/.bun"; else mkdir -p "$d/home/.bun"/{bin,install/cache/x}; fi
-  chown -R nobody "$d"
+  chown -R nobody: "$d"
   bash -c "exec -a '$d/bin/Runner.Listener run' sleep 300" &
   [[ "${2:-}" != busy ]] || bash -c "exec -a '$d/bin/Runner.Worker spawn' sleep 300" &
   disown -a
@@ -150,7 +165,7 @@ check log '[[ $(grep -c "runners=large$" $t/log) == 2 && $(field before_mb) == "
 clean --over 90 --down-to 75; check down-to-again '[[ $rc == 0 ]] && full mid && tail -1 $t/log | grep -qE "under the limit.* before_mb=[0-9]+ used_mb=[0-9]+ runners=none$"'
 rm -f "$t/scale"
 
-fill() { mkdir -p "$t/root/$1"/{_work/app,home/.cache/x}; head -c "$2M" /dev/zero >"$t/root/$1/_work/app/data"; chown -R nobody "$t/root/$1"; }
+fill() { mkdir -p "$t/root/$1"/{_work/app,home/.cache/x}; head -c "$2M" /dev/zero >"$t/root/$1/_work/app/data"; chown -R nobody: "$t/root/$1"; }
 fresh; runner few; fill few 2; runner hot busy; fill hot 100; touch "$t/scale"; sleep 0.3
 clean --over 90 --down-to 75; check rest-first '[[ $rc == 0 ]] && ! full few && tail -1 $t/log | grep -qE "resting=0 .* target not reachable runners=few$"'
 fill few 2; n=$(wc -l <"$t/paused"); clean --over 90 --down-to 75
@@ -179,4 +194,45 @@ check rest-undeleted '((rc == 5 && m >= 6144 && m < 10240)) && grep -q "could no
 rm -f "$t/scale"
 fresh; runner stuck; rm -r "$t/root/stuck/_work"/{app,_temp}; chown root "$t/root/stuck/home"{,/.bun/install,/.npm}; sleep 0.3
 clean; check stuck '[[ $rc == 5 ]] && [[ -d $t/root/stuck/home/.cache/x ]] && runs stuck && tail -1 $t/log | grep -q "cleaned=0 .* runners=none$"'
+
+store() { mkdir -p "$t/root/$1/bun-cache"; head -c "$2M" /dev/zero >"$t/root/$1/bun-cache/pkg"; chown -R nobody: "$t/root/$1"; }
+whole() { [[ -s "$t/root/$1/bun-cache/pkg" ]]; }
+fresh; rm -rf "$t/state"; runner few; fill few 2; for x in few late held; do [[ $x == few ]] || runner $x; store $x 6; done; runner hot busy; fill hot 100
+(cd "$t/root/held/bun-cache" && exec -a "$t/root/held/user" sleep 300) & disown -a; touch "$t/scale"; sleep 0.3
+clean; check store-daily '[[ $rc == 0 ]] && whole few && ! full few && tail -1 $t/log | grep -q "stores=none"'
+fill few 20; clean --over 130 --down-to 125; check store-enough '[[ $rc == 0 ]] && whole few && ! full few'
+clean --dry-run --over 90 --down-to 75; check store-dry-run 'whole few && [[ ! -e $t/state/few ]] && tail -1 $t/log | grep -q "stores=[a-z,]*few"'
+fill few 2
+cat >"$t/bin/rm" <<S
+#!/bin/bash
+# The job starts here: the listener runs again and the old store is not deleted yet.
+[[ -e "\${*: -1}/old/1/pkg" ]] && runuser -u nobody -- cp /etc/hostname "$t/root/few/bun-cache/new"
+exec /usr/bin/rm "\$@"
+S
+chmod +x "$t/bin/rm"; clean --over 90 --down-to 75; rm "$t/bin/rm"
+check store '[[ $rc == 0 && -e $t/state/few ]] && ! full few && ! whole few && runs few && tail -1 $t/log | grep -qE "stores=few runners=.*few"'
+check store-job '[[ -s $t/root/few/bun-cache/new && "$(stat -c %U:%a $t/root/few/bun-cache)" == nobody:755 ]]'
+check store-late 'whole late && runs late'
+check store-used 'whole held && grep -q "store in use, skipped: held" $t/out'
+store few 6; clean --over 90 --down-to 75; check store-rest '[[ $rc == 0 ]] && whole few && tail -1 $t/log | grep -q "stores=none"'
+fresh; rm -rf "$t/state"; for x in zapped next; do runner $x; rm -r "$t/root/$x"/{_work/{app,_temp},home}; store $x 6; done; runner hot busy; fill hot 100; sleep 0.3
+clean --over 90 --down-to 75; check store-dead '[[ $rc == 4 && -e $t/state/zapped ]] && whole next && ! tail -1 $t/log | grep -q "not reachable"'
+only_stores() { fresh; rm -rf "$t/state"; for x in "$@"; do runner $x; rm -r "$t/root/$x"/{_work/{app,_temp},home}; store $x 6; done; runner hot busy; fill hot 100; sleep 0.3; }
+only_stores begin after; clean --over 90 --down-to 75; rm -f "$t/drain"
+check store-drain '[[ $rc == 0 ]] && ! whole begin && whole after && grep -q "a drain started" $t/out && ! tail -1 $t/log | grep -q "not reachable"'
+only_stores runs; cp /usr/bin/sleep "$t/root/runs/bun-cache/tool"; "$t/root/runs/bun-cache/tool" 300 & disown -a; sleep 0.2
+clean --over 90 --down-to 75; check store-runs '[[ $rc == 0 ]] && whole runs && grep -q "store in use, skipped: runs" $t/out'
+cp "$t/bin/fstrim" "$t/fstrim"; echo "touch $t/drain" >>"$t/bin/fstrim"
+only_stores one; clean --over 90 --down-to 75; rm -f "$t/drain"; mv "$t/fstrim" "$t/bin/fstrim"
+check store-drain-first 'whole one && ! tail -1 $t/log | grep -q "not reachable"'
+only_stores begin; store begin 2; clean --over 90 --down-to 75; rm -f "$t/drain"
+check store-drain-last '! whole begin && ! tail -1 $t/log | grep -q "not reachable"'
+only_stores few; chmod 2775 "$t/root/few/bun-cache"
+printf '#!/bin/sh\nexit 1\n' >"$t/bin/perl"; chmod +x "$t/bin/perl"; clean --over 90 --down-to 75; rm "$t/bin/perl"
+check store-swap '[[ $rc == 5 ]] && whole few && grep -q "could not move: few/bun-cache" $t/log'
+clean --over 90 --down-to 75; check store-mode '! whole few && [[ "$(stat -c %U:%G:%a $t/root/few/bun-cache)" == "nobody:$(id -gn nobody):2775" ]]'
+only_stores few; mkdir -m 700 "$t/prize"
+runuser -u nobody -- perl -e 'while (1) { for (glob "$ARGV[0]/.clean.*") { symlink $ARGV[1], "$_/old/$ARGV[2]" } }' "$t/root" "$t/prize" "${LINK:-1}" & disown -a
+for x in 1 2 3 4 5 6; do rm -rf "$t/state"; store few 6; clean --over 90 --down-to 75; done; pkill -f "^perl -e while"
+check store-link '[[ "$(stat -c %U:%a $t/prize)" == root:700 && -d $t/root/few/bun-cache && ! -L $t/root/few/bun-cache ]]'
 exit "$bad"
