@@ -145,7 +145,7 @@ clean_runner() {
   fi
   k=0 moved=0 unmoved=$UNMOVED since=$SECONDS
   while IFS= read -r entry; do
-    ((SECONDS - since < 15)) || { log "the pause is too long, the rest stays: $name"; UNMOVED=$((UNMOVED + 1)); break; }
+    ((SECONDS - since < 15)) || { log "a long pause, the next run takes the rest: $name"; break; }
     k=$((k + 1)); move "$user" "$d/$entry" "$trash/old/$k" 2>/dev/null &&
       moved=$((moved + 1)) || { log "could not move: $name/$entry"; UNMOVED=$((UNMOVED + 1)); }
   done < <(targets "$d" "${find_args[@]}")
@@ -181,18 +181,20 @@ rested() {
 # What git does not track in the job checkouts, relative to the runner folder. The user of the jobs asks git, and the
 # options stop a config of the checkout that names a program or another folder. Git does not follow links.
 untracked() {
-  local c f list
+  local c f list names=() start=$SECONDS
   list="$(mktemp)" || return 0
   for c in "$1"/_work/[!_]*/*; do
     [[ -d "$c/.git" && -f "$c/.git/index" && "$(real "$c/.git")" == "$c/.git" ]] || continue
+    ((SECONDS - start < 8)) || break # A job can make many checkouts, so all of them share one limit.
     (cd "$c" && as_user "$(stat -c %U "$1/_work")" env -i PATH="$PATH" HOME=/ GIT_CONFIG_NOSYSTEM=1 \
       git -c core.fsmonitor=false --git-dir=.git --work-tree=. ls-files -z --others --directory) >"$list" 2>/dev/null || continue
     # A job chooses these names, so they never go into a program text. A name with a new line stays.
     while IFS= read -r -d '' f; do
-      f="${c#"$1"/}/${f%/}"; [[ "$f" == *$'\n'* ]] || printf '%s\n' "$f"
+      f="${c#"$1"/}/${f%/}"; [[ "$f" == *$'\n'* ]] || names+=("$f")
     done <"$list"
   done
   rm -f -- "$list"
+  ((${#names[@]} == 0)) || printf '%s\n' "${names[@]}"
 }
 # The user of the jobs can stop its own processes, or let them wait for ever. Then root goes on without them. They also
 # do not get the lock of this run.

@@ -58,6 +58,8 @@
 #   co-space   a name is ".git" or "apps" with a space at its end    the real .git and apps stay
 #   co-hang    git waits for ever for its config        that runner stays, the next one is cleared
 #   co-stopped git stops itself during the pause        the listener runs again within seconds
+#   co-stopped-many  the same with 6 checkouts          the same, they share one time limit
+#   co-slow    many files, and each move is slow        the pause ends, exit 0, the next run takes the rest
 #   co-moved-stopped  the move stops itself             the same
 #   co-died    the log has no result, the job died      nothing goes for 6 hours
 #   co-rooted  root owns a folder in the checkout       exit 5, and the next run leaves the runner alone
@@ -314,6 +316,11 @@ stops() { # <program> <runner>: it stops itself while the listener is paused
 }
 fresh; checkout still; stops git still; sleep 0.3; SECONDS=0
 under; rm "$t/bin/git"; check co-stopped '((SECONDS < 20)) && built still && runs still'
+fresh; checkout still; for x in 1 2 3 4 5; do cp -a "$t/root/still/_work/app/app" "$t/root/still/_work/app/app$x"; done; stops git still; sleep 0.3; SECONDS=0
+under; rm "$t/bin/git"; check co-stopped-many '((rc == 0 && SECONDS < 20)) && built still && runs still'
+fresh; checkout slow; c="$t/root/slow/_work/app/app"; touch "$c"/z{1..6}; chown -R nobody: "$c"; printf '#!/bin/sh\nsleep 4; exec /usr/bin/mv "$@"\n' >"$t/bin/mv"; chmod +x "$t/bin/mv"; sleep 0.3; SECONDS=0
+under; rm "$t/bin/mv"; check co-slow '((rc == 0 && SECONDS < 25)) && runs slow && [[ -e $c/z6 ]] && ! built slow && grep -q "a long pause, the next run takes the rest: slow" $t/log'
+under; check co-slow-next '[[ $rc == 0 && ! -e $c/z6 ]] && bare slow'
 fresh; rm -rf "$t/state"; checkout still; stops mv still; sleep 0.3; SECONDS=0
 under; rm "$t/bin/mv"; check co-moved-stopped '((rc == 5 && SECONDS < 35)) && built still && runs still'
 fresh; checkout died 359; echo x >"$t/root/died/_diag/Worker_1.log"; touch -d '359 minutes ago' "$t/root/died/_diag/Worker_1.log"; sleep 0.3
