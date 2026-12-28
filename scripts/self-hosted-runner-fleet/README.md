@@ -241,6 +241,11 @@ in that line. The rest of the disk is then in busy runners or outside the lists 
 rest for 6 hours, so their jobs do not start with empty caches every 30 minutes. A plain `clean`
 ignores the rest. A folder that could not move or go gives a log line and exit code 5. `HOST DISK LOW` means that the Windows disk has less than 80 GB free.
 
+A run with `--down-to` that still misses its target then clears the Bun stores (`<runner>/bun-cache`), one runner at
+a time, until it reaches the target. It skips a busy runner and a store that a process still uses. An empty folder
+takes the place of the store at once, because other paths can link to it. The log line names these runners in
+`stores=`. Each one is a cold start, and the runner then rests for 6 hours. A plain `clean` keeps the stores.
+
 A runner folder is a folder with a `.runner` or `config.sh` file. One with no service is
 listed as an orphan. `--prune-orphans` deletes it. `clean` refuses to run when it finds
 runner folders and no runner services at all, so a broken `systemctl` cannot make every
