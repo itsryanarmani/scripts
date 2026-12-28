@@ -121,7 +121,12 @@ clean_runner() {
   user="$(stat -c %U "$d/_work" 2>/dev/null || stat -c %U "$d")"
   trash="$(mktemp -d "$ROOT/.clean.XXXXXX")" || return 1
   PAUSED="$listener" TRASH="$trash"
-  chmod 711 "$trash" && install -d -o "$user" "$trash/old" "$trash/old/empty" || return 1
+  chmod 711 "$trash" && install -d -o "$user" "$trash/old" || return 1
+  # The user makes this folder too: as root, a link that a job puts there would give it any folder.
+  if ((STORES)) && ! runuser -u "$user" -- bash -c 'mkdir "$2" && chgrp --reference="$1" "$2" && chmod --reference="$1" "$2"' _ "$d/bun-cache" "$trash/old/1" 2>/dev/null; then
+    PAUSED=''; rm -rf --one-file-system -- "${trash:?}"; TRASH=''
+    log "could not prepare an empty store: $name"; return 1
+  fi
   # A move to another disk is a slow copy, so it must not happen during the pause.
   if [[ "$(stat -c %d "$d" "$d/_work" "$d/home" "$trash" 2>/dev/null | sort -u | wc -l)" != 1 ]]; then
     PAUSED=''; rm -rf -- "${trash:?}"; TRASH=''
@@ -133,7 +138,7 @@ clean_runner() {
   fi
   k=0 moved=0
   while read -r entry; do
-    k=$((k + 1)); move "$user" "$d/$entry" "$trash/old" "$k" 2>/dev/null &&
+    k=$((k + 1)); move "$user" "$d/$entry" "$trash/old/$k" 2>/dev/null &&
       moved=$((moved + 1)) || { log "could not move: $name/$entry"; UNMOVED=$((UNMOVED + 1)); }
   done < <(targets "$d" "${find_args[@]}")
   resume
@@ -157,10 +162,11 @@ busy() { busy_in "$1" || pgrep -P "$2" >/dev/null 2>&1; }
 # Only for a runner that is idle, and after a clean only when it is back.
 old_logs() { find "$1/_diag" -type f -mtime +7 -delete 2>/dev/null; }
 in_use() { [[ -n "$(find /proc/[0-9]*/{cwd,fd} -maxdepth 1 \( -lname "$1" -o -lname "$1/*" \) -print -quit 2>/dev/null)" ]]; }
-# Other paths link to a store, so an empty folder takes its place at once.
+# Other paths link to a store, so it must never be missing. It changes places with the empty folder in one
+# step (renameat2 with RENAME_EXCHANGE). This mv has no option for that.
 move() {
-  if ((!STORES)); then runuser -u "$1" -- mv -T -- "$2" "$3/$4"; return; fi
-  runuser -u "$1" -- bash -c 'mv -T -- "$1" "$2/$3" && { mv -T -- "$2/empty" "$1" || { mv -T -- "$2/$3" "$1"; false; }; }' _ "$2" "$3" "$4"
+  if ((!STORES)); then runuser -u "$1" -- mv -T -- "$2" "$3"; return; fi
+  runuser -u "$1" -- perl -e 'exit(syscall(`uname -m` =~ /x86_64/ ? 316 : 276, -100, $ARGV[0], -100, $ARGV[1], 2) ? 1 : 0)' "$2" "$3"
 }
 resume() { [[ -z "$PAUSED" ]] || kill -CONT "$PAUSED" 2>/dev/null; PAUSED=''; }
 # What to clear, relative to the runner folder: with STORES only the Bun store, else a fixed list of caches, and _work but for the kept names.
@@ -254,10 +260,11 @@ cmd_clean() {
   # The stores come last, because the next job of such a runner must download its packages again.
   STORES=1
   for d in "${dirs[@]}"; do
-    if ((DOWN_TO == 0 || drain || failed)) || low_enough || draining; then break; fi
+    if ((DOWN_TO == 0 || drain || failed)) || low_enough; then break; fi
     [[ -z "$ONLY" || "$(basename "$d")" == "$ONLY" ]] && [[ -n "${UNIT_FOR[$d]:-}" ]] && ! rests "$d" || continue
     clean_runner "$d" "${UNIT_FOR[$d]}"; rc=$?
     case "$rc" in 0) stores+=("$(basename "$d")") ;; 2) failed=1 ;; esac
+    if draining; then drain=1; log "a drain started: this run stops here"; fi
   done
   ((DRY || ${#stores[@]} == 0)) || rest "${stores[@]}"
   after="$(used_mb)"
