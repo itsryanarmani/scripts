@@ -10,7 +10,8 @@
 #
 # What "clean" does, in order of risk:
 #   1. For each runner folder whose service is active and has no running job: pause the
-#      listener, move away the job checkouts in _work (keeps _tool, _actions and _update) and
+#      listener, move away the job checkouts in _work (keeps _tool, _actions and _update, and
+#      <repo>/.next-build-cache in a run without --down-to) and
 #      the package caches in its own home folder, when it has one (<runner>/home), resume the
 #      listener, then delete. A runner with a job is never touched, and one that was already
 #      stopped stays stopped. When a runner does not come back, "clean" stops there.
@@ -46,8 +47,9 @@ DRAIN_MARK="${RUNNER_DRAIN_MARK:-/run/dell-drain}"
 STATE="${RUNNER_MAINT_STATE:-/var/lib/runner-host-maint}" # One empty file for each runner that rests.
 HOST_DISK="${RUNNER_HOST_DISK:-/mnt/c}" # On WSL2: the Windows disk that holds the virtual disk file.
 KEEP_IN_WORK=(_tool _actions _update)
+BUILD_CACHE=.next-build-cache # In $RUNNER_WORKSPACE (_work/<repo>). Only a clean with --down-to clears it.
 HOME_CACHES=(.cache .npm/_cacache .bun/install/cache)
-DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 DOWN_TO=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0 DRY_MB=0 CLEARED_MB=0 STORES=0 CHECKOUTS=0 IN_CHECKOUTS=0 NOTE=""
+DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 DOWN_TO=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0 DRY_MB=0 CLEARED_MB=0 STORES=0 CHECKOUTS=0 IN_CHECKOUTS=0 PAUSES=0 NOTE=""
 REST_MIN=360 MIN_GAIN_MB=5120 HOST_LOW_MB=81920 IDLE_MIN=30 FAILED_MIN=360 MAX_CHECKOUTS=5
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG" 2>/dev/null; }
@@ -143,7 +145,7 @@ clean_runner() {
     resume; rm -rf -- "${trash:?}"; TRASH=''
     echo "store in use, skipped: $name"; return 1
   fi
-  k=0 moved=0 unmoved=$UNMOVED since=$SECONDS
+  k=0 moved=0 unmoved=$UNMOVED since=$SECONDS PAUSES=$((PAUSES + 1))
   while IFS= read -r entry; do
     ((SECONDS - since < 15)) || { log "a long pause, the next run takes the rest: $name"; break; }
     k=$((k + 1)); move "$user" "$d/$entry" "$trash/old/$k" 2>/dev/null &&
@@ -221,7 +223,13 @@ targets() {
     [[ ! -L "$d/bun-cache" && -n "$(ls -A "$d/bun-cache" 2>/dev/null)" ]] && echo bun-cache
     return 0
   fi
-  [[ -L "$d/_work" || ! -d "$d/_work" ]] || find "$d/_work" -mindepth 1 -maxdepth 1 "$@" -printf '_work/%f\n'
+  if [[ ! -L "$d/_work" && -d "$d/_work" ]]; then
+    find "$d/_work" -mindepth 1 -maxdepth 1 "$@" -printf '_work/%f\n' | while IFS= read -r k; do
+      if ((DOWN_TO == 0)) && [[ ! -L "$d/$k" && ! -L "$d/$k/$BUILD_CACHE" && -d "$d/$k/$BUILD_CACHE" ]]; then
+        find "$d/$k" -mindepth 1 -maxdepth 1 ! -name "$BUILD_CACHE" -printf "%p\n" | cut -c"$((${#d} + 2))-"
+      else printf '%s\n' "$k"; fi
+    done
+  fi
   for k in "${HOME_CACHES[@]}"; do
     [[ -d "$d/home/$k" && "$(real "$d/home/$k")" == "$d/home/$k" ]] && echo "home/$k"
   done
@@ -268,10 +276,11 @@ drain_now() { draining || return 1; drain=1; log "a drain started: this run stop
 # Uses the variables of cmd_clean. This step does not count for the target of --down-to.
 clean_checkouts() {
   local names=()
-  IN_CHECKOUTS=1
+  IN_CHECKOUTS=1 PAUSES=0
   for d in "${dirs[@]}"; do
     [[ -z "$ONLY" || "$(basename "$d")" == "$ONLY" ]] && [[ -n "${UNIT_FOR[$d]:-}" ]] || continue
-    if ((${#names[@]} >= MAX_CHECKOUTS)) || draining; then break; fi
+    # A dry run pauses nothing, so it counts the names.
+    if ((PAUSES >= MAX_CHECKOUTS || ${#names[@]} >= MAX_CHECKOUTS)) || draining; then break; fi
     if rests "$d.checkouts"; then continue; fi
     clean_runner "$d" "${UNIT_FOR[$d]}"
     case "$?" in 0) names+=("$(basename "$d")") ;; 2) failed=1; break ;; esac

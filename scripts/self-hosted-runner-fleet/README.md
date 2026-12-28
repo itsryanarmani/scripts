@@ -248,6 +248,9 @@ anyway. The runner must have ended its last job 30 minutes ago, or 6 hours ago w
 5 runners at most, and the log names them after `checkouts=`. `.git` and all caches stay. Do not use the option on a host
 where a workflow sets `clean: false`, or where a job reads files that an earlier job left in the checkout.
 
+A workflow can keep a Next.js build cache in `$RUNNER_WORKSPACE/.next-build-cache`. The daily `clean` and `--checkouts`
+leave it alone. A run with `--down-to` clears it with the rest of the workspace, because the disk is low then.
+
 A run with `--down-to` that still misses its target then clears the Bun stores (`<runner>/bun-cache`), one runner at
 a time, until it reaches the target. It skips a busy runner and a store that a process still uses. The store and an
 empty folder change places in one step, because other paths can link to it. That step needs `perl`. The log line names these runners in
