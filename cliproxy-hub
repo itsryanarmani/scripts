@@ -85,9 +85,21 @@ cmd_check() {
   n=$(models_count "http://127.0.0.1:$PORT" "$(local_key)")
   [ -n "$n" ] && [ "$n" -gt 0 ] && ok "local /v1/models returns $n models" || bad "local /v1/models returned nothing"
 
-  if "$TS" serve status 2>&1 | grep -q "$PORT"; then ok "tailscale serve exposes :$PORT"; else bad "tailscale serve has no :$PORT rule (run: cliproxy-hub serve)"; fi
+  # Match in bash. `grep -q` closes the pipe early, and with pipefail that reads as "no rule".
+  rules=$("$TS" serve status 2>&1 || true)
+  if [[ "$rules" == *":$PORT"* ]]; then ok "tailscale serve exposes :$PORT"; else bad "tailscale serve has no :$PORT rule (run: cliproxy-hub serve)"; fi
+  # A URL line opens each rule. Funnel puts that URL on the public internet.
+  while read -r url; do
+    kind=https; [[ "$url" != tcp:* ]] || kind=tcp
+    [[ "$url" =~ :([0-9]+)$ ]] && port="${BASH_REMATCH[1]}" || port=443
+    bad "the hub is on the public internet at $url (run: tailscale funnel --$kind=$port off)"
+  done < <(awk -v hub=":$PORT" '/^[a-z]+:\/\// { url = /Funnel on/ ? $1 : "" } url && /^\|--/ && $NF ~ hub "(/|$)" { print url }' <<< "$rules")
 
-  if [ "$(pmset -g 2>/dev/null | awk '$1=="sleep"{print $2}')" = 0 ] || pmset -g assertions 2>/dev/null | grep -q 'PreventSystemSleep *1'; then ok "system sleep is blocked"
+  # On battery, macOS ignores `caffeinate -s`, but a caffeinate with no end still stops idle sleep.
+  power=$(pmset -g 2>/dev/null; pmset -g assertions 2>/dev/null) || true
+  if awk '$1 == "sleep" && $2 == 0 { yes = 1 } $1 == "PreventSystemSleep" && $2 == 1 { yes = 1 }
+      /^ *pid / { idle = /\(caffeinate\).*PreventUserIdleSystemSleep/ }
+      idle && /asserting forever/ { yes = 1 } END { exit !yes }' <<< "$power"; then ok "idle sleep is blocked (a closed lid still sleeps)"
   else bad "system sleep is not blocked; the hub sleeps and every client stops (see skills/cliproxy-hub)"; fi
 
   seats
