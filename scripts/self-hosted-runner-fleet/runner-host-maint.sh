@@ -104,7 +104,7 @@ cmd_status() {
 # paused it takes no job, and a job that it took a moment before starts after the resume. The pause
 # lasts only for the renames. The slow delete comes later.
 clean_runner() {
-  local d="$1" unit="$2" name listener user trash entry k moved find_args=() entries=()
+  local d="$1" unit="$2" name listener user trash entry k moved unmoved since find_args=() entries=()
   name="$(basename "$d")"
   if ! systemctl is-active --quiet "$unit"; then echo "inactive, left alone: $name"; return 1; fi
   listener="$(pgrep -f "^$d/.*Runner\.Listener ")"
@@ -143,12 +143,14 @@ clean_runner() {
     resume; rm -rf -- "${trash:?}"; TRASH=''
     echo "store in use, skipped: $name"; return 1
   fi
-  k=0 moved=0
-  while read -r entry; do
+  k=0 moved=0 unmoved=$UNMOVED since=$SECONDS
+  while IFS= read -r entry; do
+    ((SECONDS - since < 15)) || { log "the pause is too long, the rest stays: $name"; UNMOVED=$((UNMOVED + 1)); break; }
     k=$((k + 1)); move "$user" "$d/$entry" "$trash/old/$k" 2>/dev/null &&
       moved=$((moved + 1)) || { log "could not move: $name/$entry"; UNMOVED=$((UNMOVED + 1)); }
   done < <(targets "$d" "${find_args[@]}")
   resume
+  ((!IN_CHECKOUTS || UNMOVED == unmoved)) || rest "$name.checkouts" # A person must fix it, so do not try again at once.
   ((!STORES || moved == 0)) || rest "$name" # At once, so that a run that stops here does not lose it.
   sleep 1
   if ! systemctl is-active --quiet "$unit" || [[ "$(ps -o stat= -p "$listener")" != [SR]* ]]; then
@@ -168,24 +170,33 @@ clean_runner() {
 # A job runs, or the listener has a child that will become one.
 busy() { busy_in "$1" || pgrep -P "$2" >/dev/null 2>&1 || { ((IN_CHECKOUTS)) && ! rested "$1"; }; }
 # The last job ended long ago. The runner writes one Worker log for each job, and the log ends with the job.
-# Without a log the end is not known, so the answer is no.
+# Without a log the end is not known, so the answer is no. A log without a result is from a job that died, so it failed.
 rested() {
-  local log
+  local log result
   log="$(find "$1/_diag" -maxdepth 1 -type f -name 'Worker_*.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)"
   [[ -n "$log" && -z "$(find "$log" -mmin "-$IDLE_MIN")" ]] || return 1
-  [[ -z "$(find "$log" -mmin "-$FAILED_MIN")" ]] || ! grep -aoE 'Job result after all job steps finish: [A-Za-z]+' "$log" | tail -1 | grep -q 'Failed$'
+  result="$(timeout -k 1 5 grep -aoE 'Job result after all job steps finish: [A-Za-z]+' "$log" | tail -1)"
+  [[ -n "$result" && "$result" != *Failed || -z "$(find "$log" -mmin "-$FAILED_MIN")" ]]
 }
 # What git does not track in the job checkouts, relative to the runner folder. The user of the jobs asks git, and the
 # options stop a config of the checkout that names a program or another folder. Git does not follow links.
 untracked() {
-  local c
+  local c f list
+  list="$(mktemp)" || return 0
   for c in "$1"/_work/[!_]*/*; do
     [[ -d "$c/.git" && -f "$c/.git/index" && "$(real "$c/.git")" == "$c/.git" ]] || continue
-    (cd "$c" && runuser -u "$(stat -c %U "$1/_work")" -- env -i PATH="$PATH" HOME=/ GIT_CONFIG_NOSYSTEM=1 \
-      git -c core.fsmonitor=false --git-dir=.git --work-tree=. ls-files -z --others --directory) 2>/dev/null |
-      grep -zvP '\n' | tr '\0' '\n' | sed "s|/\$||; s|^|${c#"$1"/}/|"
+    (cd "$c" && as_user "$(stat -c %U "$1/_work")" env -i PATH="$PATH" HOME=/ GIT_CONFIG_NOSYSTEM=1 \
+      git -c core.fsmonitor=false --git-dir=.git --work-tree=. ls-files -z --others --directory) >"$list" 2>/dev/null || continue
+    # A job chooses these names, so they never go into a program text. A name with a new line stays.
+    while IFS= read -r -d '' f; do
+      f="${c#"$1"/}/${f%/}"; [[ "$f" == *$'\n'* ]] || printf '%s\n' "$f"
+    done <"$list"
   done
+  rm -f -- "$list"
 }
+# The user of the jobs can stop its own processes, or let them wait for ever. Then root goes on without them. They also
+# do not get the lock of this run.
+as_user() { local u="$1"; shift; timeout -k 1 5 runuser -u "$u" -- "$@" 9>&-; }
 # Only for a runner that is idle, and after a clean only when it is back.
 old_logs() { find "$1/_diag" -type f -mtime +7 -delete 2>/dev/null; }
 in_use() { [[ -n "$(find /proc/[0-9]*/{cwd,exe,fd,map_files} -maxdepth 1 \( -lname "$1" -o -lname "$1/*" \) -print -quit 2>/dev/null)" ]]; }
@@ -193,9 +204,9 @@ in_use() { [[ -n "$(find /proc/[0-9]*/{cwd,exe,fd,map_files} -maxdepth 1 \( -lna
 # step (renameat2 with RENAME_EXCHANGE). This mv has no option for that.
 move() {
   # A folder above the entry can be a link by now, and then the entry is not in the checkout.
-  if ((IN_CHECKOUTS)); then runuser -u "$1" -- bash -c '[[ "$(readlink -f -- "${1%/*}")" == "${1%/*}" ]] && mv -T -- "$1" "$2"' _ "$2" "$3"; return; fi
-  if ((!STORES)); then runuser -u "$1" -- mv -T -- "$2" "$3"; return; fi
-  runuser -u "$1" -- perl -e 'exit(syscall(`uname -m` =~ /x86_64/ ? 316 : 276, -100, $ARGV[0], -100, $ARGV[1], 2) ? 1 : 0)' "$2" "$3"
+  if ((IN_CHECKOUTS)); then as_user "$1" bash -c '[[ "$(readlink -f -- "${1%/*}")" == "${1%/*}" ]] && mv -T -- "$1" "$2"' _ "$2" "$3"; return; fi
+  if ((!STORES)); then as_user "$1" mv -T -- "$2" "$3"; return; fi
+  as_user "$1" perl -e 'exit(syscall(`uname -m` =~ /x86_64/ ? 316 : 276, -100, $ARGV[0], -100, $ARGV[1], 2) ? 1 : 0)' "$2" "$3"
 }
 # The signal needs a moment. Before that, the listener could still take a job after the look at its children.
 stopped() { local i; for i in {1..40}; do [[ "$(ps -o stat= -p "$1")" != T* ]] || return 0; sleep 0.05; done; return 1; }
@@ -259,6 +270,7 @@ clean_checkouts() {
   for d in "${dirs[@]}"; do
     [[ -z "$ONLY" || "$(basename "$d")" == "$ONLY" ]] && [[ -n "${UNIT_FOR[$d]:-}" ]] || continue
     if ((${#names[@]} >= MAX_CHECKOUTS)) || draining; then break; fi
+    if rests "$d.checkouts"; then continue; fi
     clean_runner "$d" "${UNIT_FOR[$d]}"
     case "$?" in 0) names+=("$(basename "$d")") ;; 2) failed=1; break ;; esac
   done

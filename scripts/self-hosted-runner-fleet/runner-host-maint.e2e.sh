@@ -54,6 +54,13 @@
 #   co-swap    a folder becomes a link in the pause     the target of the link keeps its files, exit 5
 #   co-config  the checkout names a program or a folder    the program does not run, the folder keeps its files
 #   co-names   names with a space, a dash, a new line   the first two go, the last one stays
+#   co-program a folder name holds a command for sed    the command does not run
+#   co-space   a name is ".git" or "apps" with a space at its end    the real .git and apps stay
+#   co-hang    git waits for ever for its config        that runner stays, the next one is cleared
+#   co-stopped git stops itself during the pause        the listener runs again within seconds
+#   co-moved-stopped  the move stops itself             the same
+#   co-died    the log has no result, the job died      nothing goes for 6 hours
+#   co-rooted  root owns a folder in the checkout       exit 5, and the next run leaves the runner alone
 #   co-max     7 runners are ready                      5 go in the first run, 2 in the next
 #   co-dead    a runner does not come back              exit 4, the next runner stays
 #   co-drain   a drain starts during this step          the next runner stays
@@ -295,6 +302,25 @@ printf '#!/bin/sh\ntouch %s/ran\n' "$t/root/prog" >"$t/root/prog/prog"; chmod +x
 git -C "$t/root/tree/_work/app/app" config core.worktree "$t/prey"
 mv "$t/root/gitlink/_work/app/app/.git" "$t/root/gitlink/g"; ln -s "$t/root/gitlink/g" "$t/root/gitlink/_work/app/app/.git"; sleep 0.3
 under; check co-config '[[ $rc == 0 && ! -e $t/root/prog/ran && -e $t/prey/web/.next/cache/f ]] && bare prog && bare tree && built gitlink'
+fresh; checkout evil; c="$t/root/evil/_work/x/y|e;#"; mkdir -p "$c"; touch "$c/file" "$c/;id >\$(printf \"\\057\")tmp\$(printf \"\\057\")pwned"
+(cd "$c" && git init -q && git add file); c="$t/root/evil/_work/app/app"; touch "$c/apps " "$c/.git "; chown -R nobody: "$t/root/evil"; rm -f /tmp/pwned; sleep 0.3
+under --dry-run; check co-program-dry-run '[[ $rc == 0 && ! -e /tmp/pwned ]]'
+under; check co-program '[[ $rc == 0 && ! -e /tmp/pwned && -z "$(find "$t/root/evil/_work/x" -name ";id*")" ]]'
+check co-space 'bare evil && [[ ! -e "$c/apps " && ! -e "$c/.git " ]]'
+fresh; checkout hang; checkout next; mkfifo "$t/root/hang/fifo"; git -C "$t/root/hang/_work/app/app" config include.path "$t/root/hang/fifo"; sleep 0.3
+under; check co-hang '[[ $rc == 0 ]] && built hang && bare next && runs hang'
+stops() { # <program> <runner>: it stops itself while the listener is paused
+  printf '#!/bin/bash\n[[ "$(ps -o stat= -p "$(/usr/bin/pgrep -f "^%s/bin/Runner.Listener")")" != T* ]] || kill -STOP $$\nexec /usr/bin/%s "$@"\n' "$t/root/$2" "$1" >"$t/bin/$1"; chmod +x "$t/bin/$1"
+}
+fresh; checkout still; stops git still; sleep 0.3; SECONDS=0
+under; rm "$t/bin/git"; check co-stopped '((SECONDS < 20)) && built still && runs still'
+fresh; rm -rf "$t/state"; checkout still; stops mv still; sleep 0.3; SECONDS=0
+under; rm "$t/bin/mv"; check co-moved-stopped '((rc == 5 && SECONDS < 35)) && built still && runs still'
+fresh; checkout died 359; echo x >"$t/root/died/_diag/Worker_1.log"; touch -d '359 minutes ago' "$t/root/died/_diag/Worker_1.log"; sleep 0.3
+under; check co-died '[[ $rc == 0 ]] && built died'
+fresh; rm -rf "$t/state"; checkout part; c="$t/root/part/_work/app/app"; mkdir -p "$c/dist/x"; chown root "$c/dist"; sleep 0.3
+clean --checkouts --over 1000000 --down-to 1; check co-rooted '[[ $rc == 5 && -d $c/dist/x ]] && bare part && runs part'
+n=$(wc -l <"$t/paused"); clean --checkouts --over 1000000 --down-to 1; check co-rooted-next '[[ $rc == 0 && $(wc -l <$t/paused) == "$n" ]]'
 fresh; for x in 1 2 3 4 5 6 7; do checkout r$x; done; sleep 0.3
 under; check co-max '[[ $rc == 0 ]] && bare r5 && built r6 && built r7 && tail -1 $t/log | grep -q "checkouts=r1,r2,r3,r4,r5 "'
 under; check co-max-next 'bare r6 && bare r7'
