@@ -212,7 +212,8 @@ Run `runner-host-maint.sh` on the host, as root:
 ./runner-host-maint.sh clean --dry-run        # list the work, delete nothing
 ./runner-host-maint.sh clean                  # do it
 ./runner-host-maint.sh clean --over 300       # do it only when / holds 300 GB or more
-./runner-host-maint.sh install-timer          # "clean" at 04:15, "clean --over 300" every 4 hours
+./runner-host-maint.sh clean --over 300 --down-to 270   # largest idle runners first, stop below 270 GB
+./runner-host-maint.sh install-timer          # "clean" at 04:15, the line above every 30 minutes
 ```
 
 `clean` touches a runner only when its service is active and it has no job. It pauses the
@@ -227,6 +228,13 @@ stopped. When no job runs anywhere, `clean` also clears the service account's pa
 then trims the journal and the apt cache and runs `fstrim`. `--docker` also removes unused Docker
 images and stopped containers older than 24 hours. That is off by default, because Docker is
 shared by the whole host. `--only <runner>` cleans one runner, to try it first.
+
+The virtual disk file of WSL2 is as large as the worst moment since its last compact, so the
+limit is checked often. With `--down-to` the other runners keep their packages. Only one `clean`
+runs at a time. None starts while a drain renews `/run/dell-drain`, and a running one stops at
+its next check. Each run writes one line to
+`/var/log/runner-host-maint.log`: used space before and after, the free space of the Windows disk,
+and the cleaned runners. Each name there is one cold start. A run that does nothing logs the reason.
 
 A runner folder is a folder with a `.runner` or `config.sh` file. One with no service is
 listed as an orphan. `--prune-orphans` deletes it. `clean` refuses to run when it finds
