@@ -21,6 +21,7 @@
 #              one of 40, limit 90, target 75
 #   again      the runner was cleaned before            it is not paused and not in the log line
 #   unknown    folders that are not on the lists        they stay, in a runner folder and beside it
+#   stuck      root owns the folders of all its caches    exit 5, the runner is not in the log line
 #   options    --down-to without a higher --over        exit 2, nothing goes
 set -uo pipefail
 [[ "$(id -u)" == 0 && "$(uname)" == Linux ]] || { echo "needs root on Linux" >&2; exit 2; }
@@ -57,7 +58,11 @@ S
 cat >"$t/bin/df" <<S
 #!/bin/bash
 [[ -e "$t/scale" && "\$*" == "-m /" ]] || exec /usr/bin/df "\$@"
-printf 'head\\nfake 0 %s 0\\n' "\$((\$(du -sm "$t/root" | cut -f1) * 1024))"
+printf 'head\\nfake 0 %s 0\\n' "\$((\$(/usr/bin/du -sm "$t/root" | cut -f1) * 1024))"
+S
+cat >"$t/bin/du" <<S
+#!/bin/bash
+if [[ -e "$t/scale" ]]; then /usr/bin/du "\$@" | awk -v OFS='\t' '{\$1 *= 1024} 1'; else exec /usr/bin/du "\$@"; fi
 S
 chmod +x "$t"/bin/*
 
@@ -122,10 +127,18 @@ fresh; for x in small:10 large:30 mid:20 hot:40; do
 done
 mkdir -p "$t/root/large/unknown" "$t/root/large/home/unknown" "$t/root/notes"; touch "$t/scale"; sleep 0.3
 clean --over 90 --down-to 95; check options '[[ $rc == 2 ]] && full large'
+clean --dry-run --over 90 --down-to 75
+check down-to-dry-run '[[ $rc == 0 ]] && full large && tail -1 $t/log | grep -q "runners=large$"'
+big="$(PATH="$t/bin:$PATH" df -m / | awk 'NR==2{print $3}')"
 clean --over 90 --down-to 75
 check down-to '[[ $rc == 0 ]] && ! full large && full mid && full small'
 check down-to-busy 'full hot && [[ -s $t/root/hot/_work/app/data ]] && runs hot && [[ $(wc -l <$t/paused) == 1 ]]'
 check unknown '[[ -d $t/root/large/unknown && -d $t/root/large/home/unknown && -d $t/root/notes ]]'
-check log '[[ $(grep -c "runners=large$" $t/log) == 1 ]] && tail -1 $t/log | grep -qE "before_mb=[0-9]+ used_mb=[0-9]+"'
-clean --over 90 --down-to 75; check down-to-again '[[ $rc == 0 ]] && full mid && tail -1 $t/log | grep -q "under the limit"'
+field() { tail -1 "$t/log" | sed -E "s/.* $1=([0-9]+).*/\1/"; }
+small="$(PATH="$t/bin:$PATH" df -m / | awk 'NR==2{print $3}')"
+check log '[[ $(grep -c "runners=large$" $t/log) == 2 && $(field before_mb) == "$big" && $(field used_mb) == "$small" && $(field freed_mb) == $((big - small)) ]]'
+clean --over 90 --down-to 75; check down-to-again '[[ $rc == 0 ]] && full mid && tail -1 $t/log | grep -qE "under the limit.* before_mb=[0-9]+ used_mb=[0-9]+ runners=none$"'
+rm -f "$t/scale"
+fresh; runner stuck; rm -r "$t/root/stuck/_work"/{app,_temp}; chown root "$t/root/stuck/home"{,/.bun/install,/.npm}; sleep 0.3
+clean; check stuck '[[ $rc == 5 ]] && [[ -d $t/root/stuck/home/.cache/x ]] && runs stuck && tail -1 $t/log | grep -q "cleaned=0 .* runners=none$"'
 exit "$bad"

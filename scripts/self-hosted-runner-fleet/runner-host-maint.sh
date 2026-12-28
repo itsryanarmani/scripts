@@ -38,13 +38,15 @@ DRAIN_MARK="${RUNNER_DRAIN_MARK:-/run/dell-drain}"
 HOST_DISK="${RUNNER_HOST_DISK:-/mnt/c}" # On WSL2: the Windows disk that holds the virtual disk file.
 KEEP_IN_WORK=(_tool _actions _update)
 HOME_CACHES=(.cache .npm/_cacache .bun/install/cache)
-DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 DOWN_TO=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0
+DRY=0 PRUNE_ORPHANS=0 DOCKER=0 OVER=0 DOWN_TO=0 ONLY="" PAUSED="" TRASH="" UNMOVED=0 DRY_MB=0
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG" 2>/dev/null; }
 used_mb() { df -m / | awk 'NR==2{print $3}'; }
 host_free() { mountpoint -q "$HOST_DISK" 2>/dev/null && df -m "$HOST_DISK" | awk 'NR==2{print " host_free_mb="$4}'; }
 draining() { [[ -n "$(find "$DRAIN_MARK" -mmin -20 2>/dev/null)" ]]; }
-low_enough() { ((DOWN_TO > 0 && $(used_mb) < DOWN_TO * 1024)); }
+# A dry run deletes nothing, so it counts what it would have deleted.
+low_enough() { ((DOWN_TO > 0 && $(used_mb) - DRY_MB < DOWN_TO * 1024)); }
+nothing_to_do() { local mb; mb="$(used_mb)"; log "clean: $1, nothing to do. before_mb=$mb used_mb=$mb$(host_free) runners=none"; exit 0; }
 real() { readlink -f -- "$1" 2>/dev/null || printf '%s' "$1"; }
 is_runner_dir() { [[ -f "$1/.runner" || -f "$1/config.sh" ]]; }
 any_busy() { pgrep -f 'Runner\.Worker' >/dev/null 2>&1; }
@@ -90,7 +92,7 @@ cmd_status() {
 # paused it takes no job, and a job that it took a moment before starts after the resume. The pause
 # lasts only for the renames. The slow delete comes later.
 clean_runner() {
-  local d="$1" unit="$2" name listener user trash entry k find_args=() entries=()
+  local d="$1" unit="$2" name listener user trash entry k moved find_args=() entries=()
   name="$(basename "$d")"
   if ! systemctl is-active --quiet "$unit"; then echo "inactive, left alone: $name"; return 1; fi
   listener="$(pgrep -f "^$d/.*Runner\.Listener ")"
@@ -101,7 +103,8 @@ clean_runner() {
   mapfile -t entries < <(targets "$d" "${find_args[@]}")
   ((${#entries[@]} > 0)) || { echo "nothing to clear: $name"; return 1; }
   if ((DRY)); then
-    echo "dry-run: $name ${#entries[@]} folders, $(cd "$d" && du -scm /dev/null "${entries[@]}" 2>/dev/null | tail -1 | cut -f1) MB"
+    k="$(cd "$d" && du -scm /dev/null "${entries[@]}" 2>/dev/null | tail -1 | cut -f1)"; DRY_MB=$((DRY_MB + ${k:-0}))
+    echo "dry-run: $name ${#entries[@]} folders, ${k:-0} MB"
     return 0
   fi
 
@@ -120,10 +123,10 @@ clean_runner() {
     resume; rm -rf -- "${trash:?}"; TRASH=''
     echo "got a job, skipped: $name"; return 1
   fi
-  k=0
+  k=0 moved=0
   while read -r entry; do
-    k=$((k + 1)); runuser -u "$user" -- mv -T -- "$d/$entry" "$trash/old/$k" 2>/dev/null ||
-      { log "could not move: $name/$entry"; UNMOVED=$((UNMOVED + 1)); }
+    k=$((k + 1)); runuser -u "$user" -- mv -T -- "$d/$entry" "$trash/old/$k" 2>/dev/null &&
+      moved=$((moved + 1)) || { log "could not move: $name/$entry"; UNMOVED=$((UNMOVED + 1)); }
   done < <(targets "$d" "${find_args[@]}")
   resume
   sleep 1
@@ -131,6 +134,7 @@ clean_runner() {
     log "NOT BACK: $name ($unit) after its cleanup"; return 2
   fi
   chmod 700 "$trash"; rm -rf --one-file-system -- "${trash:?}"; TRASH=''
+  ((moved > 0)) || return 1
   return 0
 }
 
@@ -185,14 +189,14 @@ cmd_clean() {
   local d
   exec 9>/var/lock/runner-host-maint.lock
   # The limit is checked again soon, but the daily clean must not get lost behind a limit run.
-  flock -w "$((OVER > 0 ? 0 : 1800))" 9 || { log "clean: another run is active, nothing to do"; exit 0; }
+  flock -w "$((OVER > 0 ? 0 : 1800))" 9 || { nothing_to_do "another run is active"; }
   # A cleaner that was killed can leave a paused listener and a trash folder behind.
   if ! ((DRY)); then
     for d in $(pgrep -f "^$ROOT/.*Runner\.Listener "); do [[ "$(ps -o stat= -p "$d")" != T* ]] || kill -CONT "$d"; done
   fi
-  if draining; then log "clean: a drain runs, nothing to do"; exit 0; fi
+  if draining; then nothing_to_do "a drain runs"; fi
   ((DRY)) || rm -rf --one-file-system -- "$ROOT"/.clean.*
-  if (($(used_mb) < OVER * 1024)); then log "clean: under the limit of $OVER GB, nothing to do. used_mb=$(used_mb)$(host_free)"; exit 0; fi
+  if (($(used_mb) < OVER * 1024)); then nothing_to_do "under the limit of $OVER GB"; fi
   trap 'resume; [[ -z "$TRASH" ]] || rm -rf --one-file-system -- "$TRASH"' EXIT
   trap 'exit 143' INT TERM HUP
   build_map
