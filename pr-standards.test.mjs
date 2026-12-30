@@ -3051,6 +3051,10 @@ test('a pull request cannot grow the number of unit tests', () => {
     ['a Django test module', [file('billing/tests.py', '+    def test_refund_twice(self):')], '', 1],
     ['a Cypress test in the old folder', [file('cypress/integration/refund.spec.ts', cases(1))], '', 0],
     ['a focused case', [file('src/a.test.ts', "+  fit('x', () => {});")], '', 1],
+    ['Playwright calls that change a case', [file('src/a.spec.ts', "+  test.slow();\n+  test.slow(isCi, 'slow in CI');\n+  test.skip(browserName === 'webkit', 'no clipboard');\n+  test.skip(({ browserName }) => browserName === 'webkit', 'no clipboard');\n+  test.fixme();\n+  test.fail();")], '', 0],
+    ['two slow cases with a reason', [file('src/a.spec.ts', "+test('x', async () => {\n+  test.slow();\n+});\n+test('y', async () => {\n+  test.slow();\n+});")], why('src/a.spec.ts'), 0],
+    ...["it.skip('x', () => {});", "test.skip( 'x', () => {});", 'test.fixme(  `x`, async () => {});', 'it.skip(name, () => {});', 'test.fail(TITLE, async ({ page }) => { await x(); });', 'test.skip(name, async () => {']
+      .map((line) => [`a skipped case: ${line}`, [file('src/a.test.ts', `+${line}`)], '', 1]),
     ['the Go package hook', [file('a_test.go', '+func TestMain(m *testing.M) {')], '', 0],
     ['a renamed test file with no changed line', [file('src/a.test.ts', undefined, { status: 'renamed', additions: 0 })], '', 0],
   ];
